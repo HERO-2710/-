@@ -1,0 +1,382 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-sans: "IBM Plex Sans Arabic", system-ui, -apple-system, sans-serif;
+  --font-display: "Readex Pro", "IBM Plex Sans Arabic", system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+:root {
+  --bg-canvas: #F8F7F4;
+  --bg-surface: #FFFFFF;
+  --bg-inset: #F3F1EC;
+  --bg-hover: #F2F0EB;
+  --border-subtle: #E7E5E4;
+  --text-primary: #1C1917;
+  --text-secondary: #57534E;
+  --accent: #0F766E;
+  --accent-hover: #115E59;
+  --accent-fg: #FFFFFF;
+  --accent-soft: rgba(15, 118, 110, 0.09);
+  --accent-border: rgba(15, 118, 110, 0.28);
+  --urgent: #D97706;
+  --urgent-hover: #B45309;
+  --urgent-fg: #FFFFFF;
+  --urgent-soft: rgba(217, 119, 6, 0.08);
+  --urgent-border: rgba(217, 119, 6, 0.30);
+  --danger: #DC2626;
+  --danger-soft: rgba(220, 38, 38, 0.08);
+  --danger-border: rgba(220, 38, 38, 0.24);
+  --success: #0F766E;
+  --card-shadow: 0 1px 2px rgba(28, 25, 23, 0.05), 0 1px 1px rgba(28, 25, 23, 0.03);
+  --card-shadow-hover: 0 10px 24px -10px rgba(28, 25, 23, 0.14), 0 2px 6px rgba(28, 25, 23, 0.05);
+  --modal-shadow: 0 20px 45px rgba(28, 25, 23, 0.14);
+  --overlay-backdrop: rgba(28, 25, 23, 0.42);
+  --surface-glass: rgba(255, 255, 255, 0.94);
+  --poll-bar: rgba(28, 25, 23, 0.06);
+  --qr-dark: #1C1917;
+  --brand-grad-start: #14B8A6;
+  --brand-grad-mid: #0F766E;
+  --brand-grad-end: #115E59;
+}
+
+.dark {
+  --bg-canvas: #0B0F19;
+  --bg-surface: #131A2A;
+  --bg-inset: #0B0F19;
+  --bg-hover: rgba(255, 255, 255, 0.04);
+  --border-subtle: #1E293B;
+  --text-primary: #F1F5F9;
+  --text-secondary: #94A3B8;
+  --accent: #06B6D4;
+  --accent-hover: #0891B2;
+  --accent-fg: #0B0F19;
+  --accent-soft: rgba(6, 182, 212, 0.14);
+  --accent-border: rgba(6, 182, 212, 0.34);
+  --urgent: #F59E0B;
+  --urgent-hover: #D97706;
+  --urgent-fg: #0B0F19;
+  --urgent-soft: rgba(245, 158, 11, 0.08);
+  --urgent-border: rgba(245, 158, 11, 0.28);
+  --danger: #F87171;
+  --danger-soft: rgba(239, 68, 68, 0.10);
+  --danger-border: rgba(239, 68, 68, 0.26);
+  --success: #34D399;
+  --card-shadow: none;
+  --card-shadow-hover: 0 12px 28px -12px rgba(0, 0, 0, 0.55);
+  --modal-shadow: 0 24px 56px rgba(0, 0, 0, 0.55);
+  --overlay-backdrop: rgba(11, 15, 25, 0.80);
+  --surface-glass: rgba(19, 26, 42, 0.95);
+  --poll-bar: rgba(255, 255, 255, 0.05);
+  --qr-dark: #0B0F19;
+  --brand-grad-start: #22D3EE;
+  --brand-grad-mid: #06B6D4;
+  --brand-grad-end: #0284C7;
+}
+
+@layer base {
+  html, body {
+    overflow-x: clip;
+  }
+
+  html {
+    font-family: var(--font-sans);
+    background-color: var(--bg-canvas);
+    color: var(--text-primary);
+    color-scheme: light;
+    line-height: 1.65;
+    transition: background-color 260ms ease, color 220ms ease;
+  }
+
+  html.dark {
+    color-scheme: dark;
+  }
+
+  h1, h2, h3, .font-display {
+    font-family: var(--font-display);
+  }
+
+  h1 {
+    font-size: clamp(1.25rem, 1.1rem + 0.7vw, 1.55rem);
+  }
+
+  h2 {
+    font-size: clamp(1.0625rem, 0.98rem + 0.4vw, 1.25rem);
+  }
+
+  .prose-reading {
+    font-size: clamp(0.9375rem, 0.91rem + 0.12vw, 1rem);
+    line-height: 1.82;
+  }
+
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+/* Scroll Reveal (IntersectionObserver driven) */
+[data-reveal] {
+  opacity: 0;
+  transform: translate3d(0, 14px, 0);
+  transition:
+    opacity 420ms cubic-bezier(0.16, 1, 0.3, 1) var(--reveal-delay, 0ms),
+    transform 460ms cubic-bezier(0.16, 1, 0.3, 1) var(--reveal-delay, 0ms);
+  will-change: opacity, transform;
+}
+
+[data-reveal][data-revealed="true"] {
+  opacity: 1;
+  transform: translate3d(0, 0, 0);
+  will-change: auto;
+}
+
+/* Interactive Card Lift & Touch Depth */
+.card-interactive {
+  transition:
+    transform 220ms cubic-bezier(0.16, 1, 0.3, 1),
+    box-shadow 220ms ease,
+    border-color 180ms ease,
+    background-color 200ms ease;
+}
+
+@media (hover: hover) {
+  .card-interactive:hover {
+    transform: translate3d(0, -2px, 0);
+    box-shadow: var(--card-shadow-hover);
+  }
+}
+
+.card-interactive:active {
+  transform: translate3d(0, 0, 0) scale(0.992);
+}
+
+/* Tactile Press & Ripple */
+.btn-tactile {
+  transition:
+    transform 130ms cubic-bezier(0.16, 1, 0.3, 1),
+    background-color 180ms ease,
+    border-color 180ms ease,
+    color 180ms ease,
+    opacity 180ms ease;
+}
+
+.btn-tactile:active:not(:disabled) {
+  transform: scale(0.95);
+}
+
+@keyframes ui-ripple-expand {
+  0% {
+    transform: scale(0);
+    opacity: 0.32;
+  }
+  100% {
+    transform: scale(1);
+    opacity: 0;
+  }
+}
+
+.ui-ripple-wave {
+  position: absolute;
+  border-radius: 9999px;
+  background-color: currentColor;
+  pointer-events: none;
+  transform: scale(0);
+  animation: ui-ripple-expand 520ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  will-change: transform, opacity;
+}
+
+/* Theme Icon Pop Rotation */
+@keyframes theme-icon-spin-in {
+  0% {
+    opacity: 0;
+    transform: rotate(-45deg) scale(0.65);
+  }
+  100% {
+    opacity: 1;
+    transform: rotate(0deg) scale(1);
+  }
+}
+
+.theme-icon-pop {
+  animation: theme-icon-spin-in 320ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+/* Modal Backdrop & Panel Animations */
+@keyframes modal-backdrop-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes modal-backdrop-out {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+  }
+}
+
+@keyframes modal-panel-in {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 14px, 0) scale(0.96);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes modal-panel-out {
+  0% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(0, 12px, 0) scale(0.96);
+  }
+}
+
+@keyframes sheet-slide-in {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 100%, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes sheet-slide-out {
+  0% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(0, 100%, 0);
+  }
+}
+
+.modal-backdrop-enter {
+  animation: modal-backdrop-in 200ms ease forwards;
+}
+
+.modal-backdrop-exit {
+  animation: modal-backdrop-out 170ms ease forwards;
+}
+
+.modal-panel-enter {
+  animation: modal-panel-in 240ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.modal-panel-exit {
+  animation: modal-panel-out 170ms cubic-bezier(0.4, 0, 1, 1) forwards;
+}
+
+@media (max-width: 639px) {
+  .modal-panel-enter {
+    animation: sheet-slide-in 280ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  }
+
+  .modal-panel-exit {
+    animation: sheet-slide-out 170ms cubic-bezier(0.4, 0, 1, 1) forwards;
+  }
+}
+
+/* Interactive Floating Toast & Countdown Progress Bar */
+@keyframes toast-slide-in {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 16px, 0) scale(0.96);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes toast-countdown {
+  from {
+    transform: scaleX(1);
+  }
+  to {
+    transform: scaleX(0);
+  }
+}
+
+.toast-enter {
+  animation: toast-slide-in 260ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.toast-countdown-bar {
+  transform-origin: right center;
+  animation-name: toast-countdown;
+  animation-timing-function: linear;
+  animation-fill-mode: forwards;
+  will-change: transform;
+}
+
+/* GPU-accelerated Poll Bar Fill */
+.poll-fill-bar {
+  transform-origin: right center;
+  transition: transform 540ms cubic-bezier(0.16, 1, 0.3, 1);
+  will-change: transform;
+}
+
+/* Subtle Floating & Breathing Animations for Inline SVG Illustrations */
+@keyframes svg-gentle-float {
+  0%, 100% {
+    transform: translate3d(0, 0, 0);
+  }
+  50% {
+    transform: translate3d(0, -4px, 0);
+  }
+}
+
+@keyframes svg-gentle-breathe {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) scale(1);
+    opacity: 0.92;
+  }
+  50% {
+    transform: translate3d(0, -2px, 0) scale(1.025);
+    opacity: 1;
+  }
+}
+
+.svg-float {
+  animation: svg-gentle-float 4.6s ease-in-out infinite;
+  will-change: transform;
+}
+
+.svg-float-delayed {
+  animation: svg-gentle-float 5.2s ease-in-out 0.8s infinite;
+  will-change: transform;
+}
+
+.svg-breathe {
+  animation: svg-gentle-breathe 4.2s ease-in-out infinite;
+  transform-origin: center;
+  will-change: transform, opacity;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  [data-reveal] {
+    opacity: 1 !important;
+    transform: none !important;
+  }
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
