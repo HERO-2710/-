@@ -1,36 +1,54 @@
 import { useState, FormEvent } from 'react';
-import { Lock, X, AlertCircle } from 'lucide-react';
-import { RoomInfo } from '../types/hub';
+import { Lock, X, AlertCircle, ShieldCheck, Building2 } from 'lucide-react';
+import { RoomInfo, RoomRole } from '../types/hub';
 import { AnimatedModal } from './AnimatedModal';
 
 interface PasscodeModalProps {
   isOpen: boolean;
   activeRoom: RoomInfo | null;
   onClose: () => void;
-  onVerify: (code: string) => Promise<boolean>;
+  onVerify: (
+    code: string,
+    role?: RoomRole,
+    displayName?: string
+  ) => Promise<boolean>;
 }
 
-export function PasscodeModal({ isOpen, activeRoom, onClose, onVerify }: PasscodeModalProps) {
+export function PasscodeModal({
+  isOpen,
+  activeRoom,
+  onClose,
+  onVerify,
+}: PasscodeModalProps) {
+  const [role, setRole] = useState<'representative' | 'department_head'>('representative');
+  const [displayName, setDisplayName] = useState('');
   const [code, setCode] = useState('');
   const [error, setError] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
+    if (displayName.trim().length < 2) {
+      setError('يرجى إدخال الاسم الكامل للمتابعة.');
+      return;
+    }
     if (!code.trim()) {
-      setError('يرجى إدخال رمز الدخول.');
+      setError('يرجى إدخال رمز الدخول الخاص بالدور.');
       return;
     }
     setSubmitting(true);
     setError('');
     try {
-      const valid = await onVerify(code);
+      const valid = await onVerify(code.trim(), role, displayName.trim());
       if (valid) {
         setCode('');
+        setDisplayName('');
         onClose();
       } else {
-        setError('رمز المرور غير صحيح لهذه الغرفة. تأكد من الرمز وحاول مجدداً.');
+        setError('رمز الدخول غير صحيح أو لا يطابق الدور المختار لهذه الغرفة.');
       }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'تعذر التحقق من رمز الدخول.');
     } finally {
       setSubmitting(false);
     }
@@ -51,12 +69,12 @@ export function PasscodeModal({ isOpen, activeRoom, onClose, onVerify }: Passcod
           </div>
           <div>
             <h2 id="passcode-modal-title" className="text-base font-bold text-[var(--text-primary)]">
-              دخول ممثل أو مساعد الغرفة
+              دخول ممثل الشعبة أو رئيس القسم
             </h2>
             <p className="text-xs text-[var(--text-secondary)] mt-0.5">
               {activeRoom
-                ? `${activeRoom.roomName} (${activeRoom.roomCode})`
-                : 'أدخل رمز الممثل أو رمز المساعد الخاص بهذه الغرفة'}
+                ? `${activeRoom.roomName} (${activeRoom.studentCode || activeRoom.roomCode})`
+                : 'أدخل اسمك الكامل ورمز الدور الإداري لهذه الغرفة'}
             </p>
           </div>
         </div>
@@ -71,23 +89,71 @@ export function PasscodeModal({ isOpen, activeRoom, onClose, onVerify }: Passcod
       </div>
 
       <form onSubmit={handleSubmit} className="space-y-4">
+        <div className="grid grid-cols-2 gap-2">
+          <button
+            type="button"
+            onClick={() => {
+              setRole('representative');
+              setError('');
+            }}
+            className={`btn-tactile flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-xl border text-xs font-semibold cursor-pointer ${
+              role === 'representative'
+                ? 'bg-[var(--accent-soft)] border-[var(--accent-border)] text-[var(--accent)]'
+                : 'bg-[var(--bg-inset)] border-[var(--border-subtle)] text-[var(--text-secondary)]'
+            }`}
+          >
+            <ShieldCheck className="w-4 h-4 shrink-0" />
+            <span>ممثل الشعبة</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setRole('department_head');
+              setError('');
+            }}
+            className={`btn-tactile flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-xl border text-xs font-semibold cursor-pointer ${
+              role === 'department_head'
+                ? 'bg-[var(--accent-soft)] border-[var(--accent-border)] text-[var(--accent)]'
+                : 'bg-[var(--bg-inset)] border-[var(--border-subtle)] text-[var(--text-secondary)]'
+            }`}
+          >
+            <Building2 className="w-4 h-4 shrink-0" />
+            <span>رئيس القسم</span>
+          </button>
+        </div>
+
         <div>
-          <label htmlFor="rep-pin-input" className="block text-xs font-medium text-[var(--text-primary)] mb-2">
-            رمز الممثل أو رمز المساعد (Passcode)
+          <label htmlFor="admin-display-name" className="block text-xs font-medium text-[var(--text-primary)] mb-1.5">
+            {role === 'department_head' ? 'الاسم الكامل واللقب العلمي' : 'الاسم الكامل لممثل الشعبة'}
+          </label>
+          <input
+            id="admin-display-name"
+            type="text"
+            value={displayName}
+            onChange={(e) => {
+              setDisplayName(e.target.value);
+              if (error) setError('');
+            }}
+            placeholder={role === 'department_head' ? 'مثال: أ.د. مهند عبد الكريم' : 'مثال: عمر خالد الربيعي'}
+            className="w-full h-11 px-3.5 rounded-xl bg-[var(--bg-inset)] border border-[var(--border-subtle)] text-sm text-[var(--text-primary)] placeholder:text-[var(--text-secondary)]/60 focus:outline-none focus:border-[var(--accent)]"
+          />
+        </div>
+
+        <div>
+          <label htmlFor="rep-pin-input" className="block text-xs font-medium text-[var(--text-primary)] mb-1.5">
+            {role === 'department_head' ? 'رمز رئيس القسم (head_code)' : 'رمز ممثل الشعبة أو المساعد (rep_code)'}
           </label>
           <input
             id="rep-pin-input"
             type="password"
-            inputMode="numeric"
-            autoFocus
             value={code}
             onChange={(e) => {
               setCode(e.target.value);
               if (error) setError('');
             }}
-            placeholder="••••"
+            placeholder={role === 'department_head' ? 'HEAD-••••' : 'REP-••••'}
             dir="ltr"
-            className="w-full h-12 px-4 rounded-xl bg-[var(--bg-inset)] border border-[var(--border-subtle)] text-center text-lg font-mono tracking-[0.35em] text-[var(--text-primary)] placeholder:text-[var(--text-secondary)]/60 focus:outline-none focus:border-[var(--accent)] focus:ring-1 focus:ring-[var(--accent)]"
+            className="w-full h-11 px-4 rounded-xl bg-[var(--bg-inset)] border border-[var(--border-subtle)] text-center text-base font-mono tracking-wider text-[var(--text-primary)] placeholder:text-[var(--text-secondary)]/60 focus:outline-none focus:border-[var(--accent)] focus:ring-1 focus:ring-[var(--accent)]"
           />
         </div>
 
@@ -100,9 +166,11 @@ export function PasscodeModal({ isOpen, activeRoom, onClose, onVerify }: Passcod
 
         {activeRoom?.isDemo && (
           <p className="text-xs text-[var(--text-secondary)] bg-[var(--bg-inset)] border border-[var(--border-subtle)] rounded-xl px-3.5 py-2.5">
-            رمز الممثل التجريبي لهذه الغرفة:{' '}
+            {role === 'department_head' ? 'رمز رئيس القسم التجريبي:' : 'رمز ممثل الشعبة التجريبي:'}{' '}
             <span className="font-mono font-semibold text-[var(--accent)] tabular-nums" dir="ltr">
-              {activeRoom.repPasscode}
+              {role === 'department_head'
+                ? activeRoom.headCode || 'HEAD-9026'
+                : activeRoom.repCode || activeRoom.repPasscode}
             </span>
           </p>
         )}
@@ -120,7 +188,7 @@ export function PasscodeModal({ isOpen, activeRoom, onClose, onVerify }: Passcod
             disabled={submitting}
             className="btn-tactile px-5 py-2.5 min-h-[44px] text-sm font-semibold text-[var(--accent-fg)] bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-60 rounded-xl cursor-pointer"
           >
-            {submitting ? 'جارٍ التحقق...' : 'فتح لوحة الإدارة'}
+            {submitting ? 'جارٍ التحقق...' : 'توثيق الدخول الإداري'}
           </button>
         </div>
       </form>

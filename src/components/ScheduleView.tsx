@@ -12,6 +12,8 @@ import {
   CalendarClock,
   Download,
   CalendarPlus,
+  CalendarDays,
+  LayoutGrid,
 } from 'lucide-react';
 import { ExamEntry, ScheduleEntry, WeekDay } from '../types/hub';
 import {
@@ -20,11 +22,11 @@ import {
   formatArabicDate,
   formatRelativeTime,
   formatTime12Ar,
-  getDaysRemaining,
 } from '../services/dataService';
 import { IllustratedBanner } from './IllustratedBanner';
 import { SlidingTabs } from './SlidingTabs';
 import { EmptyStateIllustration } from './illustrations/VisualIllustrations';
+import { ExamCalendarView, classifyExamProximity } from './ExamCalendarView';
 import { observeScrollReveals } from '../motion/AnimationEngine';
 
 interface ScheduleViewProps {
@@ -65,6 +67,7 @@ export function ScheduleView({
     }
     return 'all';
   });
+  const [examViewMode, setExamViewMode] = useState<'calendar' | 'cards'>('calendar');
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const containerRef = useRef<HTMLDivElement>(null);
 
@@ -78,7 +81,7 @@ export function ScheduleView({
   useEffect(() => {
     if (!containerRef.current) return;
     return observeScrollReveals(containerRef.current);
-  }, [selectedDay, schedule.length, exams.length]);
+  }, [selectedDay, examViewMode, schedule.length, exams.length]);
 
   const visibleDays =
     selectedDay === 'all' ? WEEK_DAYS : WEEK_DAYS.filter((d) => d.id === selectedDay);
@@ -109,8 +112,8 @@ export function ScheduleView({
     : null;
 
   function renderDaysCountdown(dateStr: string) {
-    const days = getDaysRemaining(dateStr);
-    if (days < 0) {
+    const prox = classifyExamProximity(dateStr);
+    if (prox.state === 'past') {
       return (
         <span className="inline-flex items-center gap-1 text-xs text-[var(--text-secondary)] tabular-nums">
           <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
@@ -118,42 +121,39 @@ export function ScheduleView({
         </span>
       );
     }
-    if (days === 0) {
+    if (prox.state === 'near') {
       return (
         <span className="inline-flex items-center gap-1 text-xs font-semibold text-[var(--urgent)] tabular-nums">
           <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-          <span>اليوم</span>
-        </span>
-      );
-    }
-    if (days <= 3) {
-      return (
-        <span className="inline-flex items-center gap-1 text-xs font-semibold text-[var(--urgent)] tabular-nums">
-          <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-          <span>{days === 1 ? 'غداً' : `بعد ${days} أيام`}</span>
+          <span>{prox.label}</span>
         </span>
       );
     }
     return (
       <span className="inline-flex items-center gap-1 text-xs font-semibold text-[var(--accent)] tabular-nums">
         <Clock className="w-3.5 h-3.5 shrink-0" />
-        <span>بعد {days} أيام</span>
+        <span>{prox.label}</span>
       </span>
     );
   }
+
+  const EXAM_VIEW_TABS: { id: 'calendar' | 'cards'; label: string; icon: typeof CalendarDays }[] = [
+    { id: 'calendar', label: 'تقويم الامتحانات', icon: CalendarDays },
+    { id: 'cards', label: 'قائمة المواعيد', icon: LayoutGrid },
+  ];
 
   return (
     <div ref={containerRef} className="space-y-8">
       {/* Top Visual Section Banner */}
       <IllustratedBanner
-        title="الجدول الأسبوعي وأوقات المحاضرات"
-        description="استعرض محاضراتك النظرية والعملية موزعة على أيام الأسبوع مع أرقام القاعات، وتابع مواعيد الامتحانات وتسليم الواجبات القادمة."
+        title="الجدول الأسبوعي وتقويم الامتحانات"
+        description="استعرض محاضراتك النظرية والعملية موزعة على أيام الأسبوع، وتابع مواعيد الامتحانات عبر التقويم الشهري التفاعلي مع تمييز الامتحانات القريبة والبعيدة."
         svgVariant="schedule"
         icon={CalendarClock}
         tips={[
-          { icon: BookOpen, label: 'محاضرات نظرية' },
-          { icon: FlaskConical, label: 'مختبرات عملية' },
-          { icon: Timer, label: 'عدّاد تنازلي للامتحان القادم' },
+          { icon: BookOpen, label: 'محاضرات نظرية وعملية' },
+          { icon: CalendarDays, label: 'تقويم شهري تفاعلي للامتحانات' },
+          { icon: Timer, label: 'تمييز القريب والبعيد' },
         ]}
       />
 
@@ -329,6 +329,17 @@ export function ScheduleView({
                               <User className="w-3.5 h-3.5 text-[var(--text-secondary)] shrink-0" />
                               <span>{item.instructor}</span>
                             </span>
+                            {item.createdByName && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span className="text-[11px]">
+                                  بواسطة: {item.createdByName} —{' '}
+                                  {item.createdByRole === 'department_head'
+                                    ? 'رئيس القسم'
+                                    : 'ممثل الشعبة'}
+                                </span>
+                              </>
+                            )}
                           </div>
                         </div>
 
@@ -345,22 +356,38 @@ export function ScheduleView({
         </div>
       </section>
 
-      {/* Upcoming Exams & Deadlines Section */}
-      <section aria-label="الامتحانات والمواعيد القادمة" className="space-y-4">
-        <div>
-          <h2 className="text-lg sm:text-xl font-bold text-[var(--text-primary)]">
-            الامتحانات ومواعيد التسليم القادمة
-          </h2>
-          <p className="text-xs sm:text-sm text-[var(--text-secondary)] mt-0.5">
-            مرتبة تصاعدياً حسب أقرب موعد مع القاعة والمادة المطلوبة
-          </p>
+      {/* Upcoming Exams & Deadlines Section (Monthly Calendar + Cards View) */}
+      <section aria-label="تقويم الامتحانات والمواعيد القادمة" className="space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div>
+            <h2 className="text-lg sm:text-xl font-bold text-[var(--text-primary)]">
+              تقويم الامتحانات ومواعيد التسليم
+            </h2>
+            <p className="text-xs sm:text-sm text-[var(--text-secondary)] mt-0.5">
+              استعرض المواعيد في تقويم شهري تفاعلي مع تمييز الامتحانات القريبة (≤ 7 أيام) والبعيدة
+            </p>
+          </div>
+
+          <SlidingTabs
+            items={EXAM_VIEW_TABS}
+            value={examViewMode}
+            onChange={setExamViewMode}
+            ariaLabel="طريقة عرض الامتحانات"
+            className="self-start sm:self-center shrink-0"
+          />
         </div>
 
         {sortedExams.length === 0 ? (
           <EmptyStateIllustration
             variant="exams"
             title="لا توجد امتحانات أو مواعيد تسليم قادمة"
-            description="الجدول صافٍ حالياً؛ سيظهر أي امتحان أو واجب يضيفه ممثل الغرفة هنا مع عداد تنازلي مباشر."
+            description="الجدول صافٍ حالياً؛ سيظهر أي امتحان أو واجب يضيفه ممثل الغرفة هنا وفي التقويم الشهري."
+          />
+        ) : examViewMode === 'calendar' ? (
+          <ExamCalendarView
+            exams={sortedExams}
+            cohortTitle={cohortTitle}
+            onNotify={onNotify}
           />
         ) : (
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -385,6 +412,12 @@ export function ScheduleView({
                   {exam.notes && (
                     <p className="text-sm text-[var(--text-secondary)] leading-[1.7]">
                       {exam.notes}
+                    </p>
+                  )}
+                  {exam.createdByName && (
+                    <p className="text-[11px] text-[var(--text-secondary)]">
+                      بواسطة: {exam.createdByName} —{' '}
+                      {exam.createdByRole === 'department_head' ? 'رئيس القسم' : 'ممثل الشعبة'}
                     </p>
                   )}
                 </div>

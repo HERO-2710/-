@@ -23,6 +23,7 @@ import {
   Timer,
   CalendarPlus,
   Share2,
+  Building2,
 } from 'lucide-react';
 import {
   Announcement,
@@ -80,6 +81,7 @@ interface AnnouncementsViewProps {
 }
 
 const CATEGORY_LABELS: Record<AnnouncementCategory, string> = {
+  official: 'توجيه رسمي',
   urgent: 'عاجل',
   lecture: 'محاضرات',
   exam: 'امتحانات',
@@ -92,6 +94,7 @@ const FILTER_OPTIONS: {
   icon?: typeof AlertTriangle;
 }[] = [
   { id: 'all', label: 'الكل' },
+  { id: 'official', label: 'توجيهات القسم', icon: Building2 },
   { id: 'urgent', label: 'عاجل', icon: AlertTriangle },
   { id: 'lecture', label: 'محاضرات', icon: BookOpen },
   { id: 'exam', label: 'امتحانات', icon: FileCheck2 },
@@ -141,7 +144,9 @@ export function AnnouncementsView({
     return () => window.cancelAnimationFrame(raf);
   }, []);
 
-  const canManageAnnouncements = repRole === 'rep';
+  const canManageAnnouncements =
+    repRole === 'representative' || repRole === 'department_head';
+  const isDepartmentHead = repRole === 'department_head';
   const subjectMap = new Map(subjects.map((s) => [s.id, s]));
   const ackSet = new Set(acknowledgedIds);
 
@@ -576,7 +581,17 @@ export function AnnouncementsView({
                     <span aria-hidden="true">·</span>
                     <span className="tabular-nums">{formatRelativeTime(ann.createdAt)}</span>
                     <span aria-hidden="true">·</span>
-                    <span>{ann.author}</span>
+                    <span className="inline-flex items-center gap-1.5 font-medium text-[var(--text-primary)]">
+                      {ann.createdByRole === 'department_head' || ann.category === 'official' ? (
+                        <span className="px-2 py-0.5 rounded-md bg-[var(--accent-soft)] border border-[var(--accent-border)] text-[11px] font-semibold text-[var(--accent)]">
+                          توجيه رسمي من رئيس القسم: {ann.createdByName || ann.author}
+                        </span>
+                      ) : (
+                        <span className="px-2 py-0.5 rounded-md bg-[var(--bg-inset)] border border-[var(--border-subtle)] text-[11px] font-medium text-[var(--text-secondary)]">
+                          بواسطة: {ann.createdByName || ann.author} — ممثل الشعبة
+                        </span>
+                      )}
+                    </span>
                   </div>
 
                   <div className="flex items-center gap-1 shrink-0">
@@ -610,14 +625,18 @@ export function AnnouncementsView({
                         >
                           <Pin className="w-3.5 h-3.5" />
                         </button>
-                        <button
-                          type="button"
-                          onClick={() => onDeleteAnnouncement(ann.id)}
-                          title="حذف التبليغ"
-                          className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg bg-[var(--bg-inset)] border border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--danger)] hover:border-[var(--danger-border)] transition-colors cursor-pointer"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
+                        {(isDepartmentHead ||
+                          (ann.category !== 'official' &&
+                            ann.createdByRole !== 'department_head')) && (
+                          <button
+                            type="button"
+                            onClick={() => onDeleteAnnouncement(ann.id)}
+                            title="حذف التبليغ"
+                            className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg bg-[var(--bg-inset)] border border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--danger)] hover:border-[var(--danger-border)] transition-colors cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
                       </>
                     )}
                   </div>
@@ -804,7 +823,11 @@ export function AnnouncementsView({
 
                             {q.answer ? (
                               <div className="pt-2 mt-2 border-t border-[var(--border-subtle)] text-[14px] text-[var(--text-primary)] leading-[1.7]">
-                                <span className="font-semibold text-[var(--accent)]">رد الممثل: </span>
+                                <span className="font-semibold text-[var(--accent)]">
+                                  {q.answeredByRole === 'department_head'
+                                    ? `رد رئيس القسم${q.answeredByName ? ` (${q.answeredByName})` : ''}: `
+                                    : `رد الممثل${q.answeredByName ? ` (${q.answeredByName})` : ''}: `}
+                                </span>
                                 <span>{q.answer}</span>
                               </div>
                             ) : (

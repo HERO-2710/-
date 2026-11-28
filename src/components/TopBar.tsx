@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   Bell,
   BookOpen,
@@ -12,8 +12,15 @@ import {
   ArrowLeftRight,
   Sun,
   Moon,
+  GraduationCap,
 } from 'lucide-react';
-import { NavTab, RepRole, RoomInfo, SyncStatus } from '../types/hub';
+import {
+  AuthenticatedRoomSession,
+  NavTab,
+  RepRole,
+  RoomInfo,
+  SyncStatus,
+} from '../types/hub';
 import { formatRelativeTime } from '../services/dataService';
 import { BrandLogo } from './BrandLogo';
 
@@ -22,6 +29,7 @@ interface TopBarProps {
   onSelectTab: (tab: NavTab) => void;
   isRepUnlocked: boolean;
   repRole?: RepRole | null;
+  roomSession?: AuthenticatedRoomSession | null;
   onRepButtonClick: () => void;
   syncStatus: SyncStatus;
   activeRoom: RoomInfo | null;
@@ -30,11 +38,11 @@ interface TopBarProps {
   onToggleTheme: () => void;
 }
 
-const NAV_ITEMS: { id: NavTab; label: string; mobileLabel: string; icon: typeof Bell }[] = [
+const BASE_NAV_ITEMS: { id: NavTab; label: string; mobileLabel: string; icon: typeof Bell }[] = [
   { id: 'announcements', label: 'التبليغات', mobileLabel: 'التبليغات', icon: Bell },
   { id: 'materials', label: 'الملازم والـ PDF', mobileLabel: 'الملازم', icon: BookOpen },
   { id: 'schedule', label: 'الجدول', mobileLabel: 'الجدول', icon: Calendar },
-  { id: 'rep', label: 'إدارة الممثل', mobileLabel: 'الممثل', icon: ShieldCheck },
+  { id: 'rep', label: 'إدارة الغرفة', mobileLabel: 'الإدارة', icon: ShieldCheck },
 ];
 
 export function TopBar({
@@ -42,6 +50,7 @@ export function TopBar({
   onSelectTab,
   isRepUnlocked,
   repRole,
+  roomSession,
   onRepButtonClick,
   syncStatus,
   activeRoom,
@@ -49,6 +58,25 @@ export function TopBar({
   isDark,
   onToggleTheme,
 }: TopBarProps) {
+  const isStudentMode = roomSession?.role === 'student' && !isRepUnlocked;
+  const isDepartmentHead =
+    repRole === 'department_head' || roomSession?.role === 'department_head';
+
+  const navItems = useMemo(() => {
+    if (isStudentMode) {
+      return BASE_NAV_ITEMS.filter((item) => item.id !== 'rep');
+    }
+    return BASE_NAV_ITEMS.map((item) =>
+      item.id === 'rep'
+        ? {
+            ...item,
+            label: isDepartmentHead ? 'إشراف القسم' : 'إدارة الممثل',
+            mobileLabel: isDepartmentHead ? 'القسم' : 'الممثل',
+          }
+        : item
+    );
+  }, [isStudentMode, isDepartmentHead]);
+
   const desktopNavRef = useRef<HTMLElement>(null);
   const desktopTabRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const [desktopIndicator, setDesktopIndicator] = useState<{
@@ -73,6 +101,8 @@ export function TopBar({
         width: Math.max(0, dEl.offsetWidth - 8),
         ready: true,
       });
+    } else {
+      setDesktopIndicator((prev) => ({ ...prev, ready: false }));
     }
 
     const mEl = mobileTabRefs.current[activeTab];
@@ -82,12 +112,14 @@ export function TopBar({
         width: Math.max(0, mEl.offsetWidth - 12),
         ready: true,
       });
+    } else {
+      setMobileIndicator((prev) => ({ ...prev, ready: false }));
     }
   }, [activeTab]);
 
   useLayoutEffect(() => {
     measureIndicators();
-  }, [measureIndicators]);
+  }, [measureIndicators, navItems.length]);
 
   useEffect(() => {
     let ro: ResizeObserver | undefined;
@@ -125,6 +157,13 @@ export function TopBar({
   const iconToneClass =
     syncStatus.mode === 'offline' ? 'text-[var(--urgent)]' : 'text-[var(--accent)]';
 
+  const activeRoleShortLabel =
+    repRole === 'department_head'
+      ? 'رئيس القسم'
+      : repRole === 'assistant'
+      ? 'مساعد الممثل'
+      : 'ممثل الشعبة';
+
   return (
     <>
       <header className="sticky top-0 z-30 h-14 md:h-16 bg-[var(--surface-glass)] backdrop-blur-md border-b border-[var(--border-subtle)] shadow-[var(--card-shadow)] transition-colors duration-250">
@@ -156,7 +195,7 @@ export function TopBar({
               }`}
             />
 
-            {NAV_ITEMS.map((item) => {
+            {navItems.map((item) => {
               const isActive = activeTab === item.id;
               return (
                 <button
@@ -178,7 +217,7 @@ export function TopBar({
             })}
           </nav>
 
-          {/* Zone 3: Theme Toggle, Room Switcher, Connectivity Indicator & Rep Action */}
+          {/* Zone 3: Theme Toggle, Room Switcher, Connectivity Indicator & Role Action */}
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             <button
               type="button"
@@ -198,14 +237,14 @@ export function TopBar({
             <button
               type="button"
               onClick={onOpenRoomSelector}
-              title={activeRoom ? `${activeRoom.roomName} (${activeRoom.roomCode}) — تبديل الغرفة` : 'تبديل الغرفة'}
+              title={activeRoom ? `${activeRoom.roomName} (${activeRoom.studentCode || activeRoom.roomCode}) — تبديل الغرفة أو الدور` : 'بوابة الغرف والأدوار'}
               className="btn-tactile inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-2 min-h-[40px] text-xs font-semibold rounded-lg bg-[var(--bg-inset)] border border-[var(--border-subtle)] hover:border-[var(--accent-border)] text-[var(--text-primary)] whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
             >
               <ArrowLeftRight className="w-3.5 h-3.5 text-[var(--accent)] shrink-0" />
-              <span className="hidden sm:inline">تبديل الغرفة</span>
+              <span className="hidden sm:inline">الغرفة / الدور</span>
               {activeRoom && (
                 <span className="font-mono text-[11px] text-[var(--accent)] tabular-nums" dir="ltr">
-                  {activeRoom.roomCode}
+                  {activeRoom.studentCode || activeRoom.roomCode}
                 </span>
               )}
             </button>
@@ -241,31 +280,42 @@ export function TopBar({
               </div>
             </div>
 
-            <button
-              type="button"
-              onClick={onRepButtonClick}
-              className={`btn-tactile inline-flex items-center gap-1.5 px-2.5 sm:px-3.5 py-2 min-h-[40px] text-xs font-semibold rounded-lg whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] ${
-                isRepUnlocked
-                  ? 'bg-[var(--accent-soft)] text-[var(--accent)] border border-[var(--accent-border)]'
-                  : 'bg-[var(--bg-inset)] text-[var(--text-primary)] border border-[var(--border-subtle)] hover:border-[var(--accent-border)]'
-              }`}
-            >
-              {isRepUnlocked ? (
-                <>
-                  <LockOpen className="w-3.5 h-3.5 shrink-0" />
-                  <span className="hidden sm:inline">
-                    {repRole === 'assistant' ? 'قفل المساعد' : 'قفل الممثل'}
-                  </span>
-                  <span className="sm:hidden">قفل</span>
-                </>
-              ) : (
-                <>
-                  <Lock className="w-3.5 h-3.5 text-[var(--accent)] shrink-0" />
-                  <span className="hidden sm:inline">دخول الممثل</span>
-                  <span className="sm:hidden">الممثل</span>
-                </>
-              )}
-            </button>
+            {isStudentMode ? (
+              <button
+                type="button"
+                onClick={onOpenRoomSelector}
+                title="أنت مسجل بصفة طالب (للقراءة فقط) — اضغط لتبديل الدور أو الغرفة"
+                className="btn-tactile inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-2 min-h-[40px] text-xs font-semibold rounded-lg bg-[var(--bg-inset)] text-[var(--text-secondary)] border border-[var(--border-subtle)] hover:border-[var(--accent-border)] hover:text-[var(--text-primary)] whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+              >
+                <GraduationCap className="w-3.5 h-3.5 text-[var(--accent)] shrink-0" />
+                <span className="hidden sm:inline">طالب (قراءة فقط)</span>
+                <span className="sm:hidden">طالب</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={onRepButtonClick}
+                className={`btn-tactile inline-flex items-center gap-1.5 px-2.5 sm:px-3.5 py-2 min-h-[40px] text-xs font-semibold rounded-lg whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] ${
+                  isRepUnlocked
+                    ? 'bg-[var(--accent-soft)] text-[var(--accent)] border border-[var(--accent-border)]'
+                    : 'bg-[var(--bg-inset)] text-[var(--text-primary)] border border-[var(--border-subtle)] hover:border-[var(--accent-border)]'
+                }`}
+              >
+                {isRepUnlocked ? (
+                  <>
+                    <LockOpen className="w-3.5 h-3.5 shrink-0" />
+                    <span className="hidden sm:inline">قفل ({activeRoleShortLabel})</span>
+                    <span className="sm:hidden">قفل</span>
+                  </>
+                ) : (
+                  <>
+                    <Lock className="w-3.5 h-3.5 text-[var(--accent)] shrink-0" />
+                    <span className="hidden sm:inline">دخول الإدارة</span>
+                    <span className="sm:hidden">الإدارة</span>
+                  </>
+                )}
+              </button>
+            )}
           </div>
         </div>
       </header>
@@ -273,7 +323,9 @@ export function TopBar({
       {/* Mobile Fixed Bottom Navigation with Sliding Pill Indicator */}
       <nav
         ref={mobileNavRef}
-        className="md:hidden fixed bottom-0 inset-x-0 z-40 min-h-[58px] pb-[env(safe-area-inset-bottom)] bg-[var(--surface-glass)] backdrop-blur-md border-t border-[var(--border-subtle)] grid grid-cols-4 transition-colors duration-250"
+        className={`md:hidden fixed bottom-0 inset-x-0 z-40 min-h-[58px] pb-[env(safe-area-inset-bottom)] bg-[var(--surface-glass)] backdrop-blur-md border-t border-[var(--border-subtle)] transition-colors duration-250 grid ${
+          navItems.length === 3 ? 'grid-cols-3' : 'grid-cols-4'
+        }`}
         aria-label="التنقل السفلي"
       >
         <span
@@ -287,7 +339,7 @@ export function TopBar({
           }`}
         />
 
-        {NAV_ITEMS.map((item) => {
+        {navItems.map((item) => {
           const Icon = item.icon;
           const isActive = activeTab === item.id;
           return (

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Search,
   FolderOpen,
@@ -6,8 +6,7 @@ import {
   ExternalLink,
   Download,
   Eye,
-  ArrowRight,
-  ChevronLeft,
+  ChevronDown,
   BookOpen,
   BookMarked,
   FileSpreadsheet,
@@ -17,13 +16,25 @@ import {
   Clock,
   Share2,
   Check,
+  CalendarRange,
 } from 'lucide-react';
-import { ContributorHonor, MaterialType, RoomInfo, StudyMaterial, Subject } from '../types/hub';
+import {
+  ContributorHonor,
+  MaterialType,
+  RoomInfo,
+  SemesterTerm,
+  StudyMaterial,
+  Subject,
+} from '../types/hub';
 import {
   buildMaterialShareMessage,
   findContributorByName,
   formatArabicDate,
   formatRelativeTime,
+  getSemesterLabel,
+  MATERIAL_CATEGORY_META,
+  normalizeMemberName,
+  resolveSubjectSemester,
   triggerMaterialDownload,
 } from '../services/dataService';
 import { PreviewTarget } from './PreviewModal';
@@ -43,31 +54,47 @@ interface MaterialsViewProps {
   onNotify: (text: string, tone?: 'success' | 'error') => void;
 }
 
-const MATERIAL_TYPE_LABELS: Record<MaterialType, string> = {
-  lecture: 'ملزمة محاضرة',
-  summary: 'ملخص',
-  exam_bank: 'بنك أسئلة',
-  lab: 'مختبر / واجب',
-};
+type SemesterFilter = 'all' | SemesterTerm;
+type CategoryFilter = 'all' | MaterialType;
+
+interface SubjectFolder {
+  key: string;
+  subjectId: string;
+  name: string;
+  code: string;
+  instructor: string;
+  description: string;
+  semester: SemesterTerm;
+  files: StudyMaterial[];
+  latestDate: string;
+}
+
+const SEMESTER_TABS: {
+  id: SemesterFilter;
+  label: string;
+  icon?: typeof CalendarRange;
+}[] = [
+  { id: 'all', label: 'الكل', icon: CalendarRange },
+  { id: 'first', label: 'الكورس الأول', icon: BookOpen },
+  { id: 'second', label: 'الكورس الثاني', icon: BookMarked },
+];
+
+const CATEGORY_ORDER: MaterialType[] = ['lecture', 'summary', 'lab', 'exam_bank'];
 
 const MATERIAL_TYPE_ICONS: Record<MaterialType, typeof FileText> = {
   lecture: BookOpen,
   summary: FileSpreadsheet,
-  exam_bank: FileCheck2,
   lab: FlaskConical,
+  exam_bank: FileCheck2,
 };
 
-const TYPE_FILTERS: {
-  id: 'all' | MaterialType;
-  label: string;
-  icon?: typeof FileText;
-}[] = [
-  { id: 'all', label: 'الكل' },
-  { id: 'lecture', label: 'ملازم المحاضرات', icon: BookOpen },
-  { id: 'summary', label: 'ملخصات', icon: FileSpreadsheet },
-  { id: 'exam_bank', label: 'بنك أسئلة', icon: FileCheck2 },
-  { id: 'lab', label: 'مختبرات', icon: FlaskConical },
-];
+function formatFileCountAr(count: number): string {
+  if (count === 0) return 'لا توجد ملفات';
+  if (count === 1) return 'ملف واحد';
+  if (count === 2) return 'ملفان';
+  if (count >= 3 && count <= 10) return `${count} ملفات`;
+  return `${count} ملف`;
+}
 
 export function MaterialsView({
   subjects,
@@ -78,42 +105,144 @@ export function MaterialsView({
   onPreview,
   onNotify,
 }: MaterialsViewProps) {
-  const [selectedSubjectId, setSelectedSubjectId] = useState<string | null>(null);
+  const [semesterFilter, setSemesterFilter] = useState<SemesterFilter>('all');
   const [searchQuery, setSearchQuery] = useState('');
-  const [typeFilter, setTypeFilter] = useState<'all' | MaterialType>('all');
+  const [expandedFolderKeys, setExpandedFolderKeys] = useState<Record<string, boolean>>({});
+  const [folderCategoryTab, setFolderCategoryTab] = useState<Record<string, CategoryFilter>>({});
   const [copiedMatId, setCopiedMatId] = useState<string | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
 
-  const subjectMap = new Map(subjects.map((s) => [s.id, s]));
-  const selectedSubject = selectedSubjectId ? subjectMap.get(selectedSubjectId) ?? null : null;
+  // Build isolated Subject Folders grouped strictly by subject so files never mix across subjects
+  const subjectFolders = useMemo<SubjectFolder[]>(() => {
+    const folderMap = new Map<string, SubjectFolder>();
+    const subjectById = new Map(subjects.map((s) => [s.id, s]));
 
-  const isGlobalSearchActive = Boolean(searchQuery.trim() || typeFilter !== 'all');
+    for (const subj of subjects) {
+      const sem = resolveSubjectSemester(subj);
+      const normKey = `${sem}::${normalizeMemberName(subj.name) || subj.id}`;
+      if (!folderMap.has(normKey)) {
+        folderMap.set(normKey, {
+          key: normKey,
+          subjectId: subj.id,
+          name: subj.name,
+          code: subj.code,
+          instructor: subj.instructor,
+          description: subj.description,
+          semester: sem,
+          files: [],
+          latestDate: subj.updatedAt,
+        });
+      }
+    }
 
-  const filteredMaterials = materials
-    .filter((mat) => {
-      if (selectedSubject && mat.subjectId !== selectedSubject.id) return false;
-      if (typeFilter !== 'all' && mat.type !== typeFilter) return false;
-      if (!searchQuery.trim()) return true;
-      const q = searchQuery.trim().toLowerCase();
-      const subjName = subjectMap.get(mat.subjectId)?.name ?? '';
-      return (
-        mat.title.toLowerCase().includes(q) ||
-        subjName.toLowerCase().includes(q) ||
-        MATERIAL_TYPE_LABELS[mat.type].toLowerCase().includes(q)
-      );
-    })
-    .sort((a, b) => new Date(b.uploadedAt).getTime() - new Date(a.uploadedAt).getTime());
+    for (const mat of materials) {
+      const linkedSubj = subjectById.get(mat.subjectId);
+      const sem: SemesterTerm =
+        mat.semester ?? (linkedSubj ? resolveSubjectSemester(linkedSubj) : 'first');
+      const subjectName = mat.subjectName?.trim() || linkedSubj?.name || 'مادة دراسية';
+      const normKey = `${sem}::${normalizeMemberName(subjectName) || mat.subjectId}`;
+
+      const normalizedMat: StudyMaterial = {
+        ...mat,
+        semester: sem,
+        subjectName,
+        materialCategory: mat.materialCategory ?? mat.type,
+        type: mat.materialCategory ?? mat.type,
+      };
+
+      const existing = folderMap.get(normKey);
+      if (existing) {
+        existing.files.push(normalizedMat);
+        if (normalizedMat.uploadedAt > existing.latestDate) {
+          existing.latestDate = normalizedMat.uploadedAt;
+        }
+      } else {
+        folderMap.set(normKey, {
+          key: normKey,
+          subjectId: mat.subjectId,
+          name: subjectName,
+          code: linkedSubj?.code || 'SUBJ',
+          instructor: linkedSubj?.instructor || 'هيئة التدريس',
+          description: linkedSubj?.description || 'ملفات وملازم المادة الدراسية.',
+          semester: sem,
+          files: [normalizedMat],
+          latestDate: normalizedMat.uploadedAt,
+        });
+      }
+    }
+
+    return Array.from(folderMap.values()).map((folder) => ({
+      ...folder,
+      files: [...folder.files].sort(
+        (a, b) => new Date(b.uploadedAt).getTime() - new Date(a.uploadedAt).getTime()
+      ),
+    }));
+  }, [subjects, materials]);
+
+  // Filter folders by Semester (Level 1) and Search Query (without ever mixing subjects)
+  const visibleFolders = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return subjectFolders
+      .filter((folder) => {
+        if (semesterFilter !== 'all' && folder.semester !== semesterFilter) {
+          return false;
+        }
+        if (!q) return true;
+        const subjectMatches =
+          folder.name.toLowerCase().includes(q) ||
+          folder.code.toLowerCase().includes(q) ||
+          folder.instructor.toLowerCase().includes(q);
+        if (subjectMatches) return true;
+        return folder.files.some((m) => {
+          const catMeta = MATERIAL_CATEGORY_META[m.materialCategory ?? m.type];
+          return (
+            m.title.toLowerCase().includes(q) ||
+            (m.authorName ?? '').toLowerCase().includes(q) ||
+            catMeta.shortLabel.toLowerCase().includes(q) ||
+            catMeta.groupLabel.toLowerCase().includes(q)
+          );
+        });
+      })
+      .map((folder) => {
+        if (!q) return folder;
+        const subjectMatches =
+          folder.name.toLowerCase().includes(q) ||
+          folder.code.toLowerCase().includes(q) ||
+          folder.instructor.toLowerCase().includes(q);
+        if (subjectMatches) return folder;
+        return {
+          ...folder,
+          files: folder.files.filter((m) => {
+            const catMeta = MATERIAL_CATEGORY_META[m.materialCategory ?? m.type];
+            return (
+              m.title.toLowerCase().includes(q) ||
+              (m.authorName ?? '').toLowerCase().includes(q) ||
+              catMeta.shortLabel.toLowerCase().includes(q) ||
+              catMeta.groupLabel.toLowerCase().includes(q)
+            );
+          }),
+        };
+      });
+  }, [subjectFolders, semesterFilter, searchQuery]);
+
+  const isSearching = Boolean(searchQuery.trim());
 
   useEffect(() => {
     if (!containerRef.current) return;
     return observeScrollReveals(containerRef.current);
-  }, [selectedSubjectId, typeFilter, searchQuery, filteredMaterials.length, subjects.length]);
+  }, [semesterFilter, searchQuery, visibleFolders.length, expandedFolderKeys]);
 
-  function handleOpenPreview(mat: StudyMaterial) {
-    const subjName = subjectMap.get(mat.subjectId)?.name;
+  function toggleFolder(folderKey: string) {
+    setExpandedFolderKeys((prev) => ({
+      ...prev,
+      [folderKey]: !prev[folderKey],
+    }));
+  }
+
+  function handleOpenPreview(mat: StudyMaterial, subjectName: string) {
     onPreview({
       title: mat.title,
-      subjectName: subjName,
+      subjectName,
       uploadedAt: mat.uploadedAt,
       sizeLabel: mat.sizeLabel,
       fileFormat: mat.fileFormat,
@@ -128,9 +257,8 @@ export function MaterialsView({
     onNotify(`جارٍ تحميل: ${mat.title}`);
   }
 
-  async function handleCopyMaterialShare(mat: StudyMaterial) {
-    const subjName = subjectMap.get(mat.subjectId)?.name;
-    const text = buildMaterialShareMessage(mat, activeRoom, subjName);
+  async function handleCopyMaterialShare(mat: StudyMaterial, subjectName: string) {
+    const text = buildMaterialShareMessage(mat, activeRoom, subjectName);
     try {
       await navigator.clipboard.writeText(text);
       setCopiedMatId(mat.id);
@@ -143,6 +271,98 @@ export function MaterialsView({
     }
   }
 
+  function renderMaterialRow(mat: StudyMaterial, subjectName: string) {
+    const cat = mat.materialCategory ?? mat.type;
+    const MatTypeIcon = MATERIAL_TYPE_ICONS[cat] ?? FileText;
+    const matchedContributor = findContributorByName(contributors, mat.authorName);
+
+    return (
+      <div
+        key={mat.id}
+        className="p-3.5 sm:p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 hover:bg-[var(--bg-hover)] transition-colors"
+      >
+        <div className="flex items-start gap-3 min-w-0">
+          <div className="w-9 h-9 rounded-xl bg-[var(--bg-inset)] border border-[var(--border-subtle)] flex items-center justify-center text-[var(--accent)] shrink-0 mt-0.5">
+            {mat.fileFormat === 'LINK' ? (
+              <ExternalLink className="w-4 h-4" />
+            ) : (
+              <MatTypeIcon className="w-4 h-4" />
+            )}
+          </div>
+          <div className="min-w-0 space-y-1">
+            <h4 className="text-[15px] font-semibold text-[var(--text-primary)] leading-[1.5]">
+              {mat.title}
+            </h4>
+            <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--text-secondary)]">
+              <span className="font-medium text-[var(--accent)]">
+                {MATERIAL_CATEGORY_META[cat].shortLabel}
+              </span>
+              <span aria-hidden="true">·</span>
+              <span className="tabular-nums">{formatArabicDate(mat.uploadedAt)}</span>
+              <span aria-hidden="true">·</span>
+              <span className="font-mono tabular-nums" dir="ltr">
+                {mat.fileFormat} · {mat.sizeLabel}
+              </span>
+              {mat.authorName && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="inline-flex items-center gap-1.5 text-[var(--text-primary)] font-medium">
+                    <User className="w-3 h-3 text-[var(--accent)] shrink-0" />
+                    <span>إعداد: {mat.authorName}</span>
+                  </span>
+                  {matchedContributor && (
+                    <ContributorBadgePill contributor={matchedContributor} compact />
+                  )}
+                </>
+              )}
+              {mat.createdByName && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="text-[11px] text-[var(--text-secondary)]">
+                    رفع: {mat.createdByName} (
+                    {mat.createdByRole === 'department_head' ? 'رئيس القسم' : 'ممثل الشعبة'})
+                  </span>
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2 shrink-0 self-end sm:self-center">
+          <button
+            type="button"
+            onClick={() => handleCopyMaterialShare(mat, subjectName)}
+            title="نسخ كرسالة جاهزة للمشاركة"
+            className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] rounded-xl bg-[var(--bg-inset)] border border-[var(--border-subtle)] hover:border-[var(--accent-border)] text-xs font-medium text-[var(--text-primary)] transition-colors whitespace-nowrap cursor-pointer"
+          >
+            {copiedMatId === mat.id ? (
+              <Check className="w-3.5 h-3.5 text-[var(--accent)]" />
+            ) : (
+              <Share2 className="w-3.5 h-3.5 text-[var(--accent)]" />
+            )}
+            <span className="hidden sm:inline">مشاركة</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => handleOpenPreview(mat, subjectName)}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 min-h-[40px] rounded-xl bg-[var(--bg-inset)] border border-[var(--border-subtle)] hover:border-[var(--accent-border)] text-xs font-medium text-[var(--text-primary)] transition-colors whitespace-nowrap cursor-pointer"
+          >
+            <Eye className="w-3.5 h-3.5 text-[var(--accent)]" />
+            <span>معاينة</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => handleDownload(mat)}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 min-h-[40px] rounded-xl bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-xs font-semibold text-[var(--accent-fg)] transition-colors whitespace-nowrap cursor-pointer"
+          >
+            <Download className="w-3.5 h-3.5" />
+            <span>تحميل</span>
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div ref={containerRef} className="space-y-6">
       {materialsUpdatedAt && (
@@ -152,274 +372,250 @@ export function MaterialsView({
             <span>آخر تحديث للملازم والملفات: {formatRelativeTime(materialsUpdatedAt)}</span>
           </span>
           <span className="hidden sm:inline text-[var(--text-secondary)] tabular-nums">
-            {materials.length} ملف متاح في الغرفة
+            {subjectFolders.length} مادة · {materials.length} ملف متاح
           </span>
         </div>
       )}
 
-      {/* Top Search & Filter Bar */}
+      <IllustratedBanner
+        title="مكتبة الملازم والملخصات المقسمة"
+        description="تصفّح الملفات مقسّمة حسب الكورس الدراسي ثم اختر خانة أي مادة لفتح مجلدها المرتب إلى ملازم أساسية، ملخصات، عملي، وأسئلة سنوات سابقة."
+        svgVariant="materials"
+        icon={BookMarked}
+        tips={[
+          { icon: BookOpen, label: 'الملازم الأساسية' },
+          { icon: FileSpreadsheet, label: 'الملخصات المركزة' },
+          { icon: FlaskConical, label: 'المختبر والعملي' },
+          { icon: FileCheck2, label: 'أسئلة سنوات سابقة' },
+        ]}
+      />
+
+      {/* Level 1: Semester Filter Tabs + Search Input */}
       <div className="flex flex-col gap-3">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <SlidingTabs
+            items={SEMESTER_TABS}
+            value={semesterFilter}
+            onChange={setSemesterFilter}
+            ariaLabel="تصفية حسب الكورس الدراسي"
+          />
+
+          <span className="text-xs text-[var(--text-secondary)] tabular-nums px-1">
+            {visibleFolders.length} مادة دراسية معروضة
+          </span>
+        </div>
+
         <div className="relative flex-1">
           <Search className="w-4 h-4 text-[var(--text-secondary)] absolute right-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
           <input
             type="search"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder={
-              selectedSubject
-                ? `ابحث داخل ملازم ${selectedSubject.name}...`
-                : 'ابحث عن ملزمة، ملخص، أو اسم مادة...'
-            }
+            placeholder="ابحث باسم المادة، عنوان الملزمة، أو اسم الطالب المُعد..."
             className="w-full h-11 pr-10 pl-4 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] shadow-[var(--card-shadow)] text-sm text-[var(--text-primary)] placeholder:text-[var(--text-secondary)]/70 focus:outline-none focus:border-[var(--accent)] transition-colors"
           />
         </div>
-
-        <SlidingTabs
-          items={TYPE_FILTERS}
-          value={typeFilter}
-          onChange={setTypeFilter}
-          ariaLabel="تصفية الملفات حسب النوع"
-        />
       </div>
 
-      {/* Subject Detail Header Breadcrumb */}
-      {selectedSubject && (
-        <div className="bg-[var(--bg-surface)] border border-[var(--border-subtle)] shadow-[var(--card-shadow)] rounded-2xl p-5 sm:p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-          <div className="space-y-1.5">
-            <button
-              type="button"
-              onClick={() => setSelectedSubjectId(null)}
-              className="inline-flex items-center gap-1.5 text-xs font-semibold text-[var(--accent)] hover:opacity-80 transition-opacity cursor-pointer mb-1"
-            >
-              <ArrowRight className="w-3.5 h-3.5" />
-              <span>جميع المواد الدراسية</span>
-            </button>
-            <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--text-secondary)]">
-              <span className="font-mono tabular-nums font-semibold text-[var(--text-primary)]" dir="ltr">
-                {selectedSubject.code}
-              </span>
-              <span aria-hidden="true">·</span>
-              <span>{selectedSubject.instructor}</span>
-              <span aria-hidden="true">·</span>
-              <span>{selectedSubject.term}</span>
-            </div>
-            <h2 className="text-lg md:text-xl font-bold text-[var(--text-primary)]">
-              {selectedSubject.name}
-            </h2>
-            <p className="text-[15px] text-[var(--text-secondary)] leading-[1.75]">
-              {selectedSubject.description}
-            </p>
-          </div>
-          <div className="text-xs text-[var(--text-secondary)] shrink-0 tabular-nums">
-            {filteredMaterials.length} ملف متاح
-          </div>
-        </div>
-      )}
-
-      {/* Subjects Grid (2-column comfortable reading grid inside 720px column) */}
-      {!selectedSubject && !isGlobalSearchActive && (
-        <section aria-label="المواد الدراسية" className="space-y-5">
-          <IllustratedBanner
-            title="مكتبة الملازم والمحاضرات"
-            description="اختر أي مادة دراسية لاستعراض محاضراتها وملخصاتها مرتبة حسب الأحدث، أو استخدم شريط البحث للوصول السريع لأي ملف PDF."
-            svgVariant="materials"
-            icon={BookMarked}
-            tips={[
-              { icon: BookOpen, label: 'ملازم المحاضرات المعتمدة' },
-              { icon: FileCheck2, label: 'بنوك الأسئلة والملخصات' },
-              { icon: FlaskConical, label: 'أوراق المختبرات والواجبات' },
-            ]}
-          />
-
-          {subjects.length === 0 ? (
-            <EmptyStateIllustration
-              variant="materials"
-              title="لا توجد مواد دراسية مضافة بعد"
-              description="يمكن لممثل الدفعة أو مساعده إضافة المواد الدراسية ورفع أولى الملازم من تبويب إدارة الممثل."
-            />
-          ) : (
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-              {subjects.map((subject) => {
-                const subjectFiles = materials.filter((m) => m.subjectId === subject.id);
-                const latestDate = subjectFiles.length
-                  ? subjectFiles
-                      .map((m) => m.uploadedAt)
-                      .sort()
-                      .reverse()[0]
-                  : subject.updatedAt;
-
-                return (
-                  <button
-                    key={subject.id}
-                    type="button"
-                    data-reveal=""
-                    onClick={() => setSelectedSubjectId(subject.id)}
-                    className="card-interactive group text-right bg-[var(--bg-surface)] border border-[var(--border-subtle)] hover:border-[var(--accent-border)] shadow-[var(--card-shadow)] rounded-2xl p-5 flex flex-col justify-between gap-4 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
-                  >
-                    <div className="space-y-2">
-                      <div className="flex items-center justify-between gap-2 text-xs text-[var(--text-secondary)]">
-                        <span className="inline-flex items-center gap-1.5 font-mono font-semibold tabular-nums text-[var(--text-primary)]" dir="ltr">
-                          <BookMarked className="w-3.5 h-3.5 text-[var(--accent)] shrink-0" />
-                          {subject.code}
-                        </span>
-                        <span className="inline-flex items-center gap-1">
-                          <User className="w-3 h-3 text-[var(--text-secondary)] shrink-0" />
-                          {subject.instructor}
-                        </span>
-                      </div>
-                      <h3 className="text-base font-bold text-[var(--text-primary)] group-hover:text-[var(--accent)] transition-colors leading-snug">
-                        {subject.name}
-                      </h3>
-                      <p className="text-sm text-[var(--text-secondary)] leading-[1.7] line-clamp-2">
-                        {subject.description}
-                      </p>
-                    </div>
-
-                    <div className="pt-3 border-t border-[var(--border-subtle)] flex items-center justify-between gap-2 text-xs text-[var(--text-secondary)]">
-                      <span className="inline-flex items-center gap-1.5 text-[var(--text-primary)] font-medium tabular-nums">
-                        <FolderOpen className="w-3.5 h-3.5 text-[var(--accent)] shrink-0" />
-                        <span>{subjectFiles.length} ملفات</span>
-                      </span>
-                      <span className="inline-flex items-center gap-1 tabular-nums">
-                        <span>آخر تحديث {formatArabicDate(latestDate)}</span>
-                        <ChevronLeft className="w-3.5 h-3.5 text-[var(--text-secondary)] group-hover:text-[var(--accent)] transition-colors" />
-                      </span>
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
-          )}
-        </section>
-      )}
-
-      {/* Files List (shown inside a subject OR when search/filter is active) */}
-      {(selectedSubject || isGlobalSearchActive) && (
-        <section aria-label="قائمة الملازم والملفات" className="space-y-3">
-          {!selectedSubject && (
-            <div className="flex items-center justify-between text-xs text-[var(--text-secondary)] px-1">
-              <span>نتائج البحث والتصفية ({filteredMaterials.length} ملف)</span>
+      {/* Level 2: Subject Folders Accordion List (strictly isolated per Subject) */}
+      {visibleFolders.length === 0 ? (
+        <EmptyStateIllustration
+          variant="materials"
+          title="لا توجد مواد أو ملفات مطابقة"
+          description={
+            isSearching || semesterFilter !== 'all'
+              ? 'جرّب تغيير الكورس الدراسي أو مسح نص البحث لعرض جميع المواد.'
+              : 'لم يتم إضافة مواد أو ملازم دراسية لهذه الغرفة بعد.'
+          }
+          action={
+            (isSearching || semesterFilter !== 'all') && (
               <button
                 type="button"
                 onClick={() => {
                   setSearchQuery('');
-                  setTypeFilter('all');
+                  setSemesterFilter('all');
                 }}
-                className="text-[var(--accent)] font-semibold hover:opacity-80 cursor-pointer"
+                className="btn-tactile inline-flex items-center px-4 py-2 min-h-[42px] rounded-xl bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-[var(--accent-fg)] text-sm font-semibold transition-colors cursor-pointer"
               >
-                عرض جميع المواد
+                عرض جميع الكورسات والمواد
               </button>
-            </div>
-          )}
+            )
+          }
+        />
+      ) : (
+        <section aria-label="مجلدات المواد الدراسية" className="space-y-4">
+          {visibleFolders.map((folder) => {
+            const isExpanded = isSearching || Boolean(expandedFolderKeys[folder.key]);
+            const activeCategory: CategoryFilter = folderCategoryTab[folder.key] ?? 'all';
 
-          {filteredMaterials.length === 0 ? (
-            <EmptyStateIllustration
-              variant="materials"
-              title="لا توجد ملازم أو ملفات مطابقة"
-              description="لم يتم العثور على ملفات ضمن هذا التصنيف أو عبارة البحث الحالية."
-              action={
+            const categoryCounts: Record<MaterialType, number> = {
+              lecture: 0,
+              summary: 0,
+              lab: 0,
+              exam_bank: 0,
+            };
+            for (const f of folder.files) {
+              const c = f.materialCategory ?? f.type;
+              categoryCounts[c] = (categoryCounts[c] ?? 0) + 1;
+            }
+
+            const filesForSelectedCategory =
+              activeCategory === 'all'
+                ? folder.files
+                : folder.files.filter((f) => (f.materialCategory ?? f.type) === activeCategory);
+
+            return (
+              <article
+                key={folder.key}
+                data-reveal=""
+                className="bg-[var(--bg-surface)] border border-[var(--border-subtle)] shadow-[var(--card-shadow)] rounded-2xl overflow-hidden transition-colors"
+              >
+                {/* Subject Folder Header (Accordion Trigger) */}
                 <button
                   type="button"
-                  onClick={() => {
-                    setSearchQuery('');
-                    setTypeFilter('all');
-                  }}
-                  className="btn-tactile inline-flex items-center px-4 py-2 min-h-[42px] rounded-xl bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-[var(--accent-fg)] text-sm font-semibold transition-colors cursor-pointer"
+                  onClick={() => toggleFolder(folder.key)}
+                  aria-expanded={isExpanded}
+                  className="w-full text-right p-4 sm:p-5 flex items-start sm:items-center justify-between gap-4 hover:bg-[var(--bg-hover)] transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
                 >
-                  إعادة ضبط البحث
-                </button>
-              }
-            />
-          ) : (
-            <div className="bg-[var(--bg-surface)] border border-[var(--border-subtle)] shadow-[var(--card-shadow)] rounded-2xl divide-y divide-[var(--border-subtle)] overflow-hidden">
-              {filteredMaterials.map((mat) => {
-                const subj = subjectMap.get(mat.subjectId);
-                const MatTypeIcon = MATERIAL_TYPE_ICONS[mat.type];
-                const matchedContributor = findContributorByName(contributors, mat.authorName);
-                return (
-                  <div
-                    key={mat.id}
-                    data-reveal=""
-                    className="p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 hover:bg-[var(--bg-hover)] transition-colors"
-                  >
-                    <div className="flex items-start gap-3 min-w-0">
-                      <div className="w-10 h-10 rounded-xl bg-[var(--bg-inset)] border border-[var(--border-subtle)] flex items-center justify-center text-[var(--accent)] shrink-0 mt-0.5">
-                        {mat.fileFormat === 'LINK' ? (
-                          <ExternalLink className="w-4 h-4" />
-                        ) : (
-                          <MatTypeIcon className="w-4 h-4" />
-                        )}
-                      </div>
-                      <div className="min-w-0 space-y-1">
-                        <h4 className="text-[15.5px] font-semibold text-[var(--text-primary)] leading-[1.5]">
-                          {mat.title}
-                        </h4>
-                        <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--text-secondary)]">
-                          {subj && !selectedSubject && (
-                            <>
-                              <span className="text-[var(--text-primary)] font-medium">{subj.name}</span>
-                              <span aria-hidden="true">·</span>
-                            </>
-                          )}
-                          <span>{MATERIAL_TYPE_LABELS[mat.type]}</span>
-                          <span aria-hidden="true">·</span>
-                          <span className="tabular-nums">{formatArabicDate(mat.uploadedAt)}</span>
-                          <span aria-hidden="true">·</span>
-                          <span className="font-mono tabular-nums" dir="ltr">
-                            {mat.fileFormat} · {mat.sizeLabel}
-                          </span>
-                          {mat.authorName && (
-                            <>
-                              <span aria-hidden="true">·</span>
-                              <span className="inline-flex items-center gap-1.5 text-[var(--text-primary)] font-medium">
-                                <User className="w-3 h-3 text-[var(--accent)] shrink-0" />
-                                <span>إعداد: {mat.authorName}</span>
-                              </span>
-                              {matchedContributor && (
-                                <ContributorBadgePill contributor={matchedContributor} compact />
-                              )}
-                            </>
-                          )}
-                        </div>
-                      </div>
+                  <div className="flex items-start gap-3.5 min-w-0">
+                    <div
+                      className={`w-11 h-11 rounded-xl border flex items-center justify-center shrink-0 transition-colors ${
+                        isExpanded
+                          ? 'bg-[var(--accent)] border-[var(--accent)] text-[var(--accent-fg)]'
+                          : 'bg-[var(--accent-soft)] border-[var(--accent-border)] text-[var(--accent)]'
+                      }`}
+                    >
+                      <FolderOpen className="w-5 h-5" />
                     </div>
 
-                    <div className="flex items-center gap-2 shrink-0 self-end sm:self-center">
-                      <button
-                        type="button"
-                        onClick={() => handleCopyMaterialShare(mat)}
-                        title="نسخ كرسالة جاهزة للمشاركة"
-                        className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] rounded-xl bg-[var(--bg-inset)] border border-[var(--border-subtle)] hover:border-[var(--accent-border)] text-xs font-medium text-[var(--text-primary)] transition-colors whitespace-nowrap cursor-pointer"
-                      >
-                        {copiedMatId === mat.id ? (
-                          <Check className="w-3.5 h-3.5 text-[var(--accent)]" />
-                        ) : (
-                          <Share2 className="w-3.5 h-3.5 text-[var(--accent)]" />
-                        )}
-                        <span className="hidden sm:inline">مشاركة</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleOpenPreview(mat)}
-                        className="inline-flex items-center gap-1.5 px-3.5 py-2 min-h-[40px] rounded-xl bg-[var(--bg-inset)] border border-[var(--border-subtle)] hover:border-[var(--accent-border)] text-xs font-medium text-[var(--text-primary)] transition-colors whitespace-nowrap cursor-pointer"
-                      >
-                        <Eye className="w-3.5 h-3.5 text-[var(--accent)]" />
-                        <span>معاينة</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleDownload(mat)}
-                        className="inline-flex items-center gap-1.5 px-3.5 py-2 min-h-[40px] rounded-xl bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-xs font-semibold text-[var(--accent-fg)] transition-colors whitespace-nowrap cursor-pointer"
-                      >
-                        <Download className="w-3.5 h-3.5" />
-                        <span>تحميل</span>
-                      </button>
+                    <div className="min-w-0 space-y-1">
+                      <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--text-secondary)]">
+                        <span className="font-semibold text-[var(--accent)]">
+                          {getSemesterLabel(folder.semester)}
+                        </span>
+                        <span aria-hidden="true">·</span>
+                        <span className="font-mono tabular-nums font-semibold text-[var(--text-primary)]" dir="ltr">
+                          {folder.code}
+                        </span>
+                        <span aria-hidden="true">·</span>
+                        <span className="inline-flex items-center gap-1">
+                          <User className="w-3 h-3 shrink-0" />
+                          <span>{folder.instructor}</span>
+                        </span>
+                      </div>
+
+                      <h3 className="text-base sm:text-lg font-bold text-[var(--text-primary)] leading-snug">
+                        {folder.name}
+                      </h3>
+
+                      <p className="text-xs sm:text-sm text-[var(--text-secondary)] line-clamp-1">
+                        {folder.description}
+                      </p>
                     </div>
                   </div>
-                );
-              })}
-            </div>
-          )}
+
+                  <div className="flex items-center gap-2.5 shrink-0 self-center">
+                    <span className="px-3 py-1.5 rounded-xl bg-[var(--bg-inset)] border border-[var(--border-subtle)] text-xs font-bold text-[var(--text-primary)] tabular-nums whitespace-nowrap">
+                      {formatFileCountAr(folder.files.length)}
+                    </span>
+                    <ChevronDown
+                      className={`w-5 h-5 text-[var(--text-secondary)] transition-transform duration-200 ${
+                        isExpanded ? 'rotate-180 text-[var(--accent)]' : ''
+                      }`}
+                    />
+                  </div>
+                </button>
+
+                {/* Expanded Subject Folder Content: 4 Categorized Sub-Tabs / Grouped Sections */}
+                {isExpanded && (
+                  <div className="border-t border-[var(--border-subtle)] bg-[var(--bg-inset)]/45">
+                    {/* Sub-tabs inside this Subject Folder */}
+                    <div className="px-4 sm:px-5 py-3 border-b border-[var(--border-subtle)] flex items-center gap-2 overflow-x-auto">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setFolderCategoryTab((prev) => ({ ...prev, [folder.key]: 'all' }))
+                        }
+                        className={`px-3 py-1.5 min-h-[36px] rounded-xl text-xs font-semibold whitespace-nowrap border transition-colors cursor-pointer tabular-nums ${
+                          activeCategory === 'all'
+                            ? 'bg-[var(--accent)] border-[var(--accent)] text-[var(--accent-fg)]'
+                            : 'bg-[var(--bg-surface)] border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                        }`}
+                      >
+                        الكل ({folder.files.length})
+                      </button>
+
+                      {CATEGORY_ORDER.map((cat) => {
+                        const meta = MATERIAL_CATEGORY_META[cat];
+                        const Icon = MATERIAL_TYPE_ICONS[cat];
+                        const count = categoryCounts[cat];
+                        const active = activeCategory === cat;
+                        return (
+                          <button
+                            key={cat}
+                            type="button"
+                            onClick={() =>
+                              setFolderCategoryTab((prev) => ({ ...prev, [folder.key]: cat }))
+                            }
+                            className={`inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[36px] rounded-xl text-xs font-semibold whitespace-nowrap border transition-colors cursor-pointer tabular-nums ${
+                              active
+                                ? 'bg-[var(--accent)] border-[var(--accent)] text-[var(--accent-fg)]'
+                                : 'bg-[var(--bg-surface)] border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                            }`}
+                          >
+                            <Icon className="w-3.5 h-3.5 shrink-0" />
+                            <span>
+                              {meta.groupLabel} ({count})
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {folder.files.length === 0 ? (
+                      <div className="p-5 text-center text-xs sm:text-sm text-[var(--text-secondary)]">
+                        لم يتم رفع ملفات أو ملازم لهذه المادة بعد.
+                      </div>
+                    ) : activeCategory === 'all' ? (
+                      <div className="divide-y divide-[var(--border-subtle)]">
+                        {CATEGORY_ORDER.map((cat) => {
+                          const groupFiles = folder.files.filter(
+                            (f) => (f.materialCategory ?? f.type) === cat
+                          );
+                          if (groupFiles.length === 0) return null;
+                          const Icon = MATERIAL_TYPE_ICONS[cat];
+                          return (
+                            <div key={cat} className="bg-[var(--bg-surface)]">
+                              <div className="px-4 sm:px-5 py-2.5 bg-[var(--bg-inset)]/70 border-b border-[var(--border-subtle)] flex items-center justify-between gap-2 text-xs">
+                                <span className="inline-flex items-center gap-1.5 font-bold text-[var(--text-primary)]">
+                                  <Icon className="w-3.5 h-3.5 text-[var(--accent)] shrink-0" />
+                                  <span>{MATERIAL_CATEGORY_META[cat].groupLabel}</span>
+                                </span>
+                                <span className="text-[var(--text-secondary)] tabular-nums">
+                                  {formatFileCountAr(groupFiles.length)}
+                                </span>
+                              </div>
+                              <div className="divide-y divide-[var(--border-subtle)]">
+                                {groupFiles.map((mat) => renderMaterialRow(mat, folder.name))}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    ) : filesForSelectedCategory.length === 0 ? (
+                      <div className="p-5 text-center text-xs sm:text-sm text-[var(--text-secondary)]">
+                        لا توجد ملفات ضمن قسم «{MATERIAL_CATEGORY_META[activeCategory].groupLabel}» لهذه المادة حالياً.
+                      </div>
+                    ) : (
+                      <div className="bg-[var(--bg-surface)] divide-y divide-[var(--border-subtle)]">
+                        {filesForSelectedCategory.map((mat) => renderMaterialRow(mat, folder.name))}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </article>
+            );
+          })}
         </section>
       )}
     </div>

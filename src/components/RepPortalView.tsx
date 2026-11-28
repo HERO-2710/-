@@ -23,10 +23,16 @@ import {
   Sun,
   Moon,
   Award,
+  Clock,
+  ClipboardList,
+  Building2,
+  Users,
 } from 'lucide-react';
 import {
+  ActivityLogEntry,
   Announcement,
   AnnouncementCategory,
+  AuthenticatedRoomSession,
   ContributorBadgeType,
   ContributorHonor,
   ExamEntry,
@@ -34,7 +40,10 @@ import {
   MaterialType,
   RepRole,
   RoomInfo,
+  RoomMember,
+  RoomRole,
   ScheduleEntry,
+  SemesterTerm,
   StudyMaterial,
   Subject,
   WeekDay,
@@ -43,10 +52,20 @@ import {
   buildAnnouncementShareMessage,
   buildMaterialShareMessage,
   CONTRIBUTOR_BADGE_META,
+  fetchRoomActivityLogs,
+  fetchRoomMembers,
   formatArabicDate,
+  formatRelativeTime,
+  formatRoomExpiration,
   formatTime12Ar,
+  getProgramLabel,
+  getSemesterLabel,
+  MATERIAL_CATEGORY_META,
+  normalizeMemberName,
+  resolveSubjectSemester,
 } from '../services/dataService';
 import { SlidingTabs } from './SlidingTabs';
+import { CohortRosterView } from './CohortRosterView';
 import {
   EmptyStateIllustration,
   SectionHeroIllustration,
@@ -58,9 +77,17 @@ interface RepPortalViewProps {
   data: HubData;
   activeRoom: RoomInfo;
   repRole: RepRole | null;
+  roomSession?: AuthenticatedRoomSession | null;
+  members?: RoomMember[];
+  memberCount?: number;
+  initialSection?: AdminSection;
   isDark: boolean;
   onToggleTheme: () => void;
-  onVerifyPasscode: (code: string) => Promise<boolean>;
+  onVerifyPasscode: (
+    code: string,
+    role?: RoomRole,
+    displayName?: string
+  ) => Promise<boolean>;
   onLock: () => void;
   onAddAnnouncement: (ann: Omit<Announcement, 'id' | 'roomId' | 'createdAt' | 'questions'>) => void;
   onTogglePin: (id: string) => void;
@@ -68,6 +95,11 @@ interface RepPortalViewProps {
   onAddSubject: (subj: Omit<Subject, 'id' | 'roomId' | 'updatedAt'>) => void;
   onDeleteSubject: (id: string) => void;
   onAddMaterial: (mat: Omit<StudyMaterial, 'id' | 'roomId' | 'uploadedAt'>) => void;
+  onAddMaterialWithSubject?: (payload: {
+    semester: SemesterTerm;
+    subjectName: string;
+    material: Omit<StudyMaterial, 'id' | 'roomId' | 'uploadedAt' | 'subjectId'>;
+  }) => void;
   onDeleteMaterial: (id: string) => void;
   onSaveScheduleEntry: (entry: Omit<ScheduleEntry, 'id' | 'roomId'>, existingId?: string) => void;
   onDeleteScheduleEntry: (id: string) => void;
@@ -75,6 +107,9 @@ interface RepPortalViewProps {
   onDeleteExamEntry: (id: string) => void;
   onAddContributor: (c: Omit<ContributorHonor, 'id' | 'roomId' | 'awardedAt'>) => void;
   onDeleteContributor: (id: string) => void;
+  onRemoveMember?: (memberId: string) => Promise<void> | void;
+  onRefreshMembers?: () => Promise<void> | void;
+  onRegenerateStudentCode: () => Promise<void>;
   onGenerateAssistantPasscode: () => Promise<void>;
   onRevokeAssistantPasscode: () => Promise<void>;
   onOpenShareModal: () => void;
@@ -82,7 +117,14 @@ interface RepPortalViewProps {
   onNotify: (text: string, tone?: 'success' | 'error') => void;
 }
 
-type AdminSection = 'announcements' | 'materials' | 'schedule' | 'honors' | 'settings';
+export type AdminSection =
+  | 'announcements'
+  | 'materials'
+  | 'schedule'
+  | 'roster'
+  | 'honors'
+  | 'oversight'
+  | 'settings';
 
 const WEEK_DAY_LABELS: Record<WeekDay, string> = {
   sunday: 'الأحد',
@@ -98,6 +140,10 @@ export function RepPortalView({
   data,
   activeRoom,
   repRole,
+  roomSession,
+  members,
+  memberCount,
+  initialSection,
   isDark,
   onToggleTheme,
   onVerifyPasscode,
@@ -108,6 +154,7 @@ export function RepPortalView({
   onAddSubject,
   onDeleteSubject,
   onAddMaterial,
+  onAddMaterialWithSubject,
   onDeleteMaterial,
   onSaveScheduleEntry,
   onDeleteScheduleEntry,
@@ -115,6 +162,9 @@ export function RepPortalView({
   onDeleteExamEntry,
   onAddContributor,
   onDeleteContributor,
+  onRemoveMember,
+  onRefreshMembers,
+  onRegenerateStudentCode,
   onGenerateAssistantPasscode,
   onRevokeAssistantPasscode,
   onOpenShareModal,
@@ -122,22 +172,41 @@ export function RepPortalView({
   onNotify,
 }: RepPortalViewProps) {
   const isUnlocked = repRole !== null;
-  const isPrimaryRep = repRole === 'rep';
+  const isDepartmentHead = repRole === 'department_head';
+  const isPrimaryRep = repRole === 'representative' || repRole === 'department_head';
   const isAssistant = repRole === 'assistant';
+  const actorRole: RoomRole = isDepartmentHead ? 'department_head' : 'representative';
+  const actorName =
+    roomSession?.displayName?.trim() ||
+    (isDepartmentHead
+      ? activeRoom.headName || 'رئيس القسم'
+      : data.meta.repName || 'ممثل الشعبة');
 
+  const [unlockRole, setUnlockRole] = useState<'representative' | 'department_head'>('representative');
+  const [unlockName, setUnlockName] = useState('');
   const [pinInput, setPinInput] = useState('');
   const [pinError, setPinError] = useState('');
+  const [verifying, setVerifying] = useState(false);
   const [section, setSection] = useState<AdminSection>(() =>
-    repRole === 'assistant' ? 'materials' : 'announcements'
+    initialSection ?? (repRole === 'assistant' ? 'materials' : 'announcements')
   );
+  const [remoteMembers, setRemoteMembers] = useState<RoomMember[] | null>(null);
+  const [remoteMemberCount, setRemoteMemberCount] = useState<number | null>(null);
+  const [loadingMembers, setLoadingMembers] = useState(false);
   const [confirmReset, setConfirmReset] = useState(false);
+  const [confirmRegenerateStudent, setConfirmRegenerateStudent] = useState(false);
+  const [regeneratingStudentCode, setRegeneratingStudentCode] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [lastShareMessage, setLastShareMessage] = useState<string | null>(null);
+  const [remoteActivityLogs, setRemoteActivityLogs] = useState<ActivityLogEntry[]>([]);
+  const [loadingLogs, setLoadingLogs] = useState(false);
   const portalContainerRef = useRef<HTMLDivElement>(null);
 
   // Announcement form state
   const [annTitle, setAnnTitle] = useState('');
-  const [annCategory, setAnnCategory] = useState<AnnouncementCategory>('general');
+  const [annCategory, setAnnCategory] = useState<AnnouncementCategory>(() =>
+    isDepartmentHead ? 'official' : 'general'
+  );
   const [annSubjectId, setAnnSubjectId] = useState('');
   const [annBody, setAnnBody] = useState('');
   const [annPinned, setAnnPinned] = useState(false);
@@ -155,10 +224,14 @@ export function RepPortalView({
   const [subjName, setSubjName] = useState('');
   const [subjCode, setSubjCode] = useState('');
   const [subjInstructor, setSubjInstructor] = useState('');
+  const [subjSemester, setSubjSemester] = useState<SemesterTerm>('first');
   const [subjDesc, setSubjDesc] = useState('');
 
-  // Material form state
-  const [matSubjectId, setMatSubjectId] = useState(data.subjects[0]?.id ?? '');
+  // Material form state (hierarchical: Semester + Subject Name/Auto-create + Category)
+  const [matSemester, setMatSemester] = useState<SemesterTerm>(() =>
+    data.subjects[0] ? resolveSubjectSemester(data.subjects[0]) : 'first'
+  );
+  const [matSubjectName, setMatSubjectName] = useState(data.subjects[0]?.name ?? '');
   const [matTitle, setMatTitle] = useState('');
   const [matType, setMatType] = useState<MaterialType>('lecture');
   const [matAuthorName, setMatAuthorName] = useState('');
@@ -194,16 +267,29 @@ export function RepPortalView({
 
   async function handleUnlockSubmit(e: FormEvent) {
     e.preventDefault();
-    if (!pinInput.trim()) {
-      setPinError('يرجى إدخال رمز الدخول.');
+    if (unlockName.trim().length < 2) {
+      setPinError('يرجى إدخال الاسم الكامل للمتابعة.');
       return;
     }
-    const ok = await onVerifyPasscode(pinInput);
-    if (ok) {
-      setPinInput('');
-      setPinError('');
-    } else {
-      setPinError('رمز المرور غير صحيح.');
+    if (!pinInput.trim()) {
+      setPinError('يرجى إدخال رمز الدخول الخاص بالدور.');
+      return;
+    }
+    setVerifying(true);
+    setPinError('');
+    try {
+      const ok = await onVerifyPasscode(pinInput.trim(), unlockRole, unlockName.trim());
+      if (ok) {
+        setPinInput('');
+        setUnlockName('');
+        setPinError('');
+      } else {
+        setPinError('رمز الدخول غير صحيح أو لا يطابق الدور المختار لهذه الغرفة.');
+      }
+    } catch (err) {
+      setPinError(err instanceof Error ? err.message : 'تعذر التحقق من رمز الدخول.');
+    } finally {
+      setVerifying(false);
     }
   }
 
@@ -286,10 +372,12 @@ export function RepPortalView({
       body: annBody.trim(),
       category: annCategory,
       isPinned: annPinned,
-      author: `${data.meta.repName} (ممثل الدفعة)`,
+      author: `${actorName} (${isDepartmentHead ? 'رئيس القسم' : 'ممثل الشعبة'})`,
+      createdByName: actorName,
+      createdByRole: actorRole,
       subjectId: annSubjectId || undefined,
       attachment: attachmentObj,
-      acknowledgedCount: annCategory === 'urgent' ? 0 : undefined,
+      acknowledgedCount: annCategory === 'urgent' || annCategory === 'official' ? 0 : undefined,
       poll: builtPoll,
     };
 
@@ -334,8 +422,11 @@ export function RepPortalView({
       name: subjName.trim(),
       code: subjCode.trim().toUpperCase(),
       instructor: subjInstructor.trim(),
-      term: 'الفصل الأول',
+      term: getSemesterLabel(subjSemester),
+      semester: subjSemester,
       description: subjDesc.trim() || 'مادة دراسية معتمدة ضمن منهاج الدفعة.',
+      createdByName: actorName,
+      createdByRole: actorRole,
     });
     setSubjName('');
     setSubjCode('');
@@ -345,9 +436,9 @@ export function RepPortalView({
 
   function handleMaterialSubmit(e: FormEvent) {
     e.preventDefault();
-    const chosenSubject = matSubjectId || data.subjects[0]?.id;
-    if (!chosenSubject) {
-      onNotify('أضف مادة دراسية أولاً قبل رفع الملازم.', 'error');
+    const cleanedSubjectName = matSubjectName.trim().replace(/\s+/g, ' ');
+    if (!cleanedSubjectName) {
+      onNotify('يرجى اختيار اسم المادة أو كتابة اسم مادة جديدة.', 'error');
       return;
     }
     if (!matTitle.trim()) {
@@ -359,31 +450,55 @@ export function RepPortalView({
       .map((line) => line.trim())
       .filter(Boolean);
 
-    const matPayload: Omit<StudyMaterial, 'id' | 'roomId' | 'uploadedAt'> = {
-      subjectId: chosenSubject,
+    const matchedSubject = data.subjects.find(
+      (s) =>
+        resolveSubjectSemester(s) === matSemester &&
+        normalizeMemberName(s.name) === normalizeMemberName(cleanedSubjectName)
+    );
+
+    const basePayload = {
+      semester: matSemester,
+      subjectName: matchedSubject?.name ?? cleanedSubjectName,
+      materialCategory: matType,
       title: matTitle.trim(),
       type: matType,
       authorName: matAuthorName.trim() || undefined,
+      createdByName: actorName,
+      createdByRole: actorRole,
       sizeLabel: matSizeLabel.trim() || (matUrl.trim() ? 'رابط خارجي' : '1.0 MB'),
-      fileFormat: matDataUrl || !matUrl.trim() ? 'PDF' : 'LINK',
+      fileFormat: (matDataUrl || !matUrl.trim() ? 'PDF' : 'LINK') as 'PDF' | 'LINK',
       url: matUrl.trim() || undefined,
       dataUrl: matDataUrl,
       previewSections: sections.length > 0 ? sections : undefined,
     };
 
-    onAddMaterial(matPayload);
+    if (onAddMaterialWithSubject) {
+      onAddMaterialWithSubject({
+        semester: matSemester,
+        subjectName: matchedSubject?.name ?? cleanedSubjectName,
+        material: basePayload,
+      });
+    } else if (matchedSubject) {
+      onAddMaterial({
+        ...basePayload,
+        subjectId: matchedSubject.id,
+      });
+    } else {
+      onNotify('تعذر ربط الملف بالمادة المحددة.', 'error');
+      return;
+    }
 
-    const subjName = data.subjects.find((s) => s.id === chosenSubject)?.name;
     setLastShareMessage(
       buildMaterialShareMessage(
         {
-          ...matPayload,
+          ...basePayload,
           id: 'preview',
+          subjectId: matchedSubject?.id ?? 'new-subject',
           roomId: activeRoom.roomId,
           uploadedAt: new Date().toISOString().slice(0, 10),
         },
         activeRoom,
-        subjName
+        matchedSubject?.name ?? cleanedSubjectName
       )
     );
 
@@ -412,6 +527,8 @@ export function RepPortalView({
         hall: schHall.trim(),
         instructor: schInstructor.trim() || subj.instructor,
         sessionType: schType,
+        createdByName: actorName,
+        createdByRole: actorRole,
       },
       editingSchId
     );
@@ -448,6 +565,8 @@ export function RepPortalView({
         hall: examHall.trim(),
         notes: examNotes.trim(),
         kind: examKind,
+        createdByName: actorName,
+        createdByRole: actorRole,
       },
       editingExamId
     );
@@ -478,6 +597,8 @@ export function RepPortalView({
       studentName: honorStudentName.trim(),
       badgeType: honorBadgeType,
       reason: honorReason.trim() || CONTRIBUTOR_BADGE_META[honorBadgeType].label,
+      createdByName: actorName,
+      createdByRole: actorRole,
     });
     const submitBtn = e.currentTarget.querySelector('button[type="submit"]');
     if (submitBtn instanceof HTMLElement) {
@@ -486,6 +607,54 @@ export function RepPortalView({
     setHonorStudentName('');
     setHonorReason('');
   }
+
+  useEffect(() => {
+    if (initialSection) {
+      setSection(initialSection);
+    }
+  }, [initialSection]);
+
+  useEffect(() => {
+    if (!isDepartmentHead || section !== 'oversight') return;
+    let active = true;
+    setLoadingLogs(true);
+    fetchRoomActivityLogs(activeRoom.roomId)
+      .then((logs) => {
+        if (active && logs.length > 0) {
+          setRemoteActivityLogs(logs);
+        }
+      })
+      .finally(() => {
+        if (active) setLoadingLogs(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [isDepartmentHead, section, activeRoom.roomId, data.announcements.length, data.materials.length]);
+
+  useEffect(() => {
+    if (!isPrimaryRep || section !== 'roster') return;
+    let active = true;
+    setLoadingMembers(true);
+    fetchRoomMembers(activeRoom.roomId)
+      .then((res) => {
+        if (!active) return;
+        setRemoteMembers(res.members);
+        setRemoteMemberCount(res.totalCount);
+      })
+      .catch(() => {
+        // Fallback to data.members when offline
+      })
+      .finally(() => {
+        if (active) setLoadingMembers(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [isPrimaryRep, section, activeRoom.roomId]);
+
+  const studentRoomCode = activeRoom.studentCode || activeRoom.roomCode;
+  const expiresMeta = formatRoomExpiration(activeRoom.expiresAt);
 
   if (!isUnlocked) {
     return (
@@ -497,30 +666,93 @@ export function RepPortalView({
                 <KeyRound className="w-5 h-5" />
               </div>
               <div>
-                <h2 className="text-lg font-bold text-[var(--text-primary)]">بوابة الممثل والمساعدين</h2>
+                <h2 className="text-lg font-bold text-[var(--text-primary)]">بوابة الإدارة والرقابة</h2>
                 <p className="text-xs text-[var(--text-secondary)] mt-0.5">
-                  {activeRoom.roomName} ({activeRoom.roomCode})
+                  {activeRoom.roomName} ({studentRoomCode})
                 </p>
               </div>
             </div>
 
+            {roomSession?.role === 'student' && (
+              <div className="text-xs text-[var(--text-secondary)] bg-[var(--bg-inset)] border border-[var(--border-subtle)] rounded-xl px-3.5 py-2.5 leading-relaxed">
+                أنت مسجل حالياً بصفة <strong className="text-[var(--text-primary)]">طالب (قراءة فقط)</strong>. للدخول إلى لوحة الإدارة، اختر دورك الإداري وأدخل اسمك الكامل والرمز السري الخاص بالدور.
+              </div>
+            )}
+
             <form onSubmit={handleUnlockSubmit} className="space-y-4">
+              <div className="grid grid-cols-2 gap-2 p-1 rounded-xl bg-[var(--bg-inset)] border border-[var(--border-subtle)]">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setUnlockRole('representative');
+                    if (pinError) setPinError('');
+                  }}
+                  className={`h-9 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
+                    unlockRole === 'representative'
+                      ? 'bg-[var(--bg-surface)] text-[var(--accent)] shadow-sm border border-[var(--accent-border)]'
+                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  <ShieldCheck className="w-3.5 h-3.5" />
+                  <span>ممثل الشعبة</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setUnlockRole('department_head');
+                    if (pinError) setPinError('');
+                  }}
+                  className={`h-9 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
+                    unlockRole === 'department_head'
+                      ? 'bg-[var(--bg-surface)] text-[var(--urgent)] shadow-sm border border-[var(--urgent-border)]'
+                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  <Building2 className="w-3.5 h-3.5" />
+                  <span>رئيس القسم</span>
+                </button>
+              </div>
+
               <div>
-                <label htmlFor="portal-pin" className="block text-xs font-medium text-[var(--text-primary)] mb-2">
-                  أدخل رمز الممثل أو رمز المساعد الخاص بهذه الغرفة
+                <label htmlFor="portal-name" className="block text-xs font-medium text-[var(--text-primary)] mb-1.5">
+                  {unlockRole === 'department_head'
+                    ? 'الاسم واللقب العلمي لرئيس القسم'
+                    : 'الاسم الكامل لممثل الشعبة'}
+                </label>
+                <input
+                  id="portal-name"
+                  type="text"
+                  value={unlockName}
+                  onChange={(e) => {
+                    setUnlockName(e.target.value);
+                    if (pinError) setPinError('');
+                  }}
+                  placeholder={
+                    unlockRole === 'department_head'
+                      ? 'مثال: أ.د. أحمد كريم'
+                      : 'مثال: علي حسين كاظم'
+                  }
+                  className="w-full h-11 px-3.5 rounded-xl bg-[var(--bg-inset)] border border-[var(--border-subtle)] text-sm text-[var(--text-primary)] placeholder:text-[var(--text-secondary)]/55 focus:outline-none focus:border-[var(--accent)]"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="portal-pin" className="block text-xs font-medium text-[var(--text-primary)] mb-1.5">
+                  {unlockRole === 'department_head'
+                    ? 'رمز رئيس القسم (HEAD Code)'
+                    : 'رمز ممثل الشعبة (REP Code) أو رمز المساعد'}
                 </label>
                 <input
                   id="portal-pin"
                   type="password"
-                  inputMode="numeric"
                   value={pinInput}
                   onChange={(e) => {
                     setPinInput(e.target.value);
                     if (pinError) setPinError('');
                   }}
-                  placeholder="••••"
+                  placeholder={unlockRole === 'department_head' ? 'HEAD-••••' : 'REP-••••'}
                   dir="ltr"
-                  className="w-full h-12 px-4 rounded-xl bg-[var(--bg-inset)] border border-[var(--border-subtle)] text-center text-lg font-mono tracking-[0.35em] text-[var(--text-primary)] placeholder:text-[var(--text-secondary)]/50 focus:outline-none focus:border-[var(--accent)]"
+                  className="w-full h-11 px-4 rounded-xl bg-[var(--bg-inset)] border border-[var(--border-subtle)] text-center text-base font-mono tracking-[0.2em] text-[var(--text-primary)] placeholder:text-[var(--text-secondary)]/50 focus:outline-none focus:border-[var(--accent)]"
                 />
               </div>
 
@@ -533,18 +765,21 @@ export function RepPortalView({
 
               {activeRoom.isDemo && (
                 <p className="text-xs text-[var(--text-secondary)] bg-[var(--bg-inset)] border border-[var(--border-subtle)] rounded-xl px-3.5 py-2.5">
-                  رمز الدخول التجريبي لهذه الغرفة:{' '}
+                  رمز الدخول التجريبي لهذا الدور:{' '}
                   <span className="font-mono font-semibold text-[var(--accent)] tabular-nums" dir="ltr">
-                    {activeRoom.repPasscode}
+                    {unlockRole === 'department_head'
+                      ? activeRoom.headCode || 'HEAD-9026'
+                      : activeRoom.repCode || activeRoom.repPasscode}
                   </span>
                 </p>
               )}
 
               <button
                 type="submit"
-                className="w-full h-11 rounded-xl bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-sm font-semibold text-[var(--accent-fg)] transition-colors cursor-pointer"
+                disabled={verifying}
+                className="w-full h-11 rounded-xl bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-60 text-sm font-semibold text-[var(--accent-fg)] transition-colors cursor-pointer"
               >
-                فتح لوحة التحكم
+                {verifying ? 'جارٍ التحقق...' : 'فتح لوحة التحكم'}
               </button>
             </form>
           </div>
@@ -555,7 +790,7 @@ export function RepPortalView({
               className="w-full h-full max-w-[260px] max-h-[176px]"
             />
             <span className="text-xs font-medium text-[var(--text-secondary)]">
-              إدارة آمنة ومعزولة لبيانات الغرفة
+              إدارة محمية بصلاحيات الأدوار وعزل الغرف
             </span>
           </div>
         </div>
@@ -576,11 +811,22 @@ export function RepPortalView({
     }
   }
 
-  const availableTabs: { id: AdminSection; label: string; icon: typeof Megaphone }[] = isPrimaryRep
+  const availableTabs: { id: AdminSection; label: string; icon: typeof Megaphone }[] = isDepartmentHead
+    ? [
+        { id: 'announcements', label: 'توجيهات وتبليغات', icon: Megaphone },
+        { id: 'materials', label: 'المواد والملازم', icon: FolderPlus },
+        { id: 'schedule', label: 'الجدول والامتحانات', icon: CalendarPlus },
+        { id: 'roster', label: 'طلبة الشعبة', icon: Users },
+        { id: 'honors', label: 'لوحة الشرف', icon: Award },
+        { id: 'oversight', label: 'الرقابة وسجل النشاط', icon: ClipboardList },
+        { id: 'settings', label: 'الرموز والصلاحية', icon: UserPlus },
+      ]
+    : isPrimaryRep
     ? [
         { id: 'announcements', label: 'نشر تبليغ', icon: Megaphone },
         { id: 'materials', label: 'المواد والملازم', icon: FolderPlus },
         { id: 'schedule', label: 'الجدول والامتحانات', icon: CalendarPlus },
+        { id: 'roster', label: 'طلبة الشعبة', icon: Users },
         { id: 'honors', label: 'لوحة الشرف', icon: Award },
         { id: 'settings', label: 'المساعدون والمظهر', icon: UserPlus },
       ]
@@ -591,45 +837,83 @@ export function RepPortalView({
 
   const effectiveSection: AdminSection =
     isAssistant &&
-    (section === 'announcements' || section === 'honors' || section === 'settings')
+    (section === 'announcements' ||
+      section === 'roster' ||
+      section === 'honors' ||
+      section === 'oversight' ||
+      section === 'settings')
       ? 'materials'
+      : !isDepartmentHead && section === 'oversight'
+      ? 'announcements'
       : section;
+
+  const rosterMembers = members ?? remoteMembers ?? data.members ?? [];
+  const rosterTotalCount =
+    memberCount ?? remoteMemberCount ?? data.memberCount ?? rosterMembers.length;
 
   useEffect(() => {
     if (!portalContainerRef.current) return;
     return observeScrollReveals(portalContainerRef.current);
   }, [isUnlocked, effectiveSection]);
 
+  const combinedLogs: ActivityLogEntry[] = (() => {
+    const map = new Map<string, ActivityLogEntry>();
+    for (const item of [...remoteActivityLogs, ...(data.activityLogs ?? [])]) {
+      map.set(item.id, item);
+    }
+    return Array.from(map.values()).sort(
+      (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+    );
+  })();
+
   return (
     <div ref={portalContainerRef} className="space-y-6">
-      {/* Rep Header & Sub-Navigation */}
+      {/* Rep / Head Header & Sub-Navigation */}
       <div className="bg-[var(--bg-surface)] border border-[var(--border-subtle)] shadow-[var(--card-shadow)] rounded-2xl p-4 sm:p-5 space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="flex items-center gap-3">
             <div
               className={`w-10 h-10 rounded-xl border flex items-center justify-center shrink-0 ${
-                isPrimaryRep
+                isDepartmentHead
+                  ? 'bg-[var(--urgent-soft)] border-[var(--urgent-border)] text-[var(--urgent)]'
+                  : isPrimaryRep
                   ? 'bg-[var(--accent-soft)] border-[var(--accent-border)] text-[var(--accent)]'
                   : 'bg-[var(--urgent-soft)] border-[var(--urgent-border)] text-[var(--urgent)]'
               }`}
             >
-              <ShieldCheck className="w-5 h-5" />
+              {isDepartmentHead ? (
+                <Building2 className="w-5 h-5" />
+              ) : (
+                <ShieldCheck className="w-5 h-5" />
+              )}
             </div>
             <div>
               <div className="flex flex-wrap items-center gap-2">
                 <h2 className="text-base font-bold text-[var(--text-primary)]">
-                  {isPrimaryRep ? 'لوحة إدارة ممثل الغرفة' : 'لوحة مساعد ممثل الغرفة'}
+                  {isDepartmentHead
+                    ? 'لوحة إشراف ورقابة رئيس القسم'
+                    : isPrimaryRep
+                    ? 'لوحة إدارة ممثل الشعبة'
+                    : 'لوحة مساعد ممثل الشعبة'}
                 </h2>
                 <span
                   className={`text-[11px] font-semibold ${
-                    isPrimaryRep ? 'text-[var(--accent)]' : 'text-[var(--urgent)]'
+                    isDepartmentHead
+                      ? 'text-[var(--urgent)]'
+                      : isPrimaryRep
+                      ? 'text-[var(--accent)]'
+                      : 'text-[var(--urgent)]'
                   }`}
                 >
-                  {isPrimaryRep ? '· صلاحيات كاملة' : '· صلاحيات محدودة (الملازم والجدول فقط)'}
+                  {isDepartmentHead
+                    ? '· إشراف كامل وتوجيهات رسمية محمية'
+                    : isPrimaryRep
+                    ? '· إدارة محتوى الغرفة'
+                    : '· صلاحيات محدودة (الملازم والجدول فقط)'}
                 </span>
               </div>
               <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--text-secondary)] mt-0.5">
-                <span>{data.meta.repName}</span>
+                <span className="font-medium text-[var(--text-primary)]">{actorName}</span>
                 <span aria-hidden="true">·</span>
                 <span>{activeRoom.roomName}</span>
                 <span aria-hidden="true">·</span>
@@ -637,21 +921,21 @@ export function RepPortalView({
                   type="button"
                   onClick={() =>
                     copyWithFeedback(
-                      activeRoom.roomCode,
+                      studentRoomCode,
                       'header-code',
-                      'تم نسخ رمز الغرفة لمشاركته مع الطلبة.'
+                      'تم نسخ رمز دخول الطالب لمشاركته مع الطلبة.'
                     )
                   }
                   className="inline-flex items-center gap-1 text-[var(--accent)] hover:opacity-80 font-mono font-semibold cursor-pointer"
                   dir="ltr"
-                  title="نسخ رمز الغرفة"
+                  title="نسخ رمز الطالب"
                 >
                   {copiedKey === 'header-code' ? (
                     <Check className="w-3 h-3 text-[var(--success)]" />
                   ) : (
                     <Copy className="w-3 h-3" />
                   )}
-                  <span>{activeRoom.roomCode}</span>
+                  <span>{studentRoomCode}</span>
                 </button>
               </div>
             </div>
@@ -662,7 +946,7 @@ export function RepPortalView({
             onClick={onLock}
             className="px-3.5 py-2 min-h-[38px] text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] bg-[var(--bg-inset)] border border-[var(--border-subtle)] rounded-xl transition-colors whitespace-nowrap self-start sm:self-center cursor-pointer"
           >
-            قفل الجلسة
+            قفل الجلسة الإدارية
           </button>
         </div>
 
@@ -670,7 +954,7 @@ export function RepPortalView({
           items={availableTabs}
           value={effectiveSection}
           onChange={setSection}
-          ariaLabel="أقسام إدارة الممثل"
+          ariaLabel="أقسام إدارة الغرفة"
           surfaceClassName="bg-[var(--bg-inset)] border border-[var(--border-subtle)]"
         />
       </div>
@@ -746,6 +1030,9 @@ export function RepPortalView({
                   onChange={(e) => setAnnCategory(e.target.value as AnnouncementCategory)}
                   className="w-full h-11 px-3 rounded-xl bg-[var(--bg-inset)] border border-[var(--border-subtle)] text-sm text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent)]"
                 >
+                  {isDepartmentHead && (
+                    <option value="official">توجيه رسمي (رئيس القسم)</option>
+                  )}
                   <option value="urgent">عاجل</option>
                   <option value="lecture">محاضرات</option>
                   <option value="exam">امتحانات</option>
@@ -921,14 +1208,29 @@ export function RepPortalView({
                 const subjName = ann.subjectId
                   ? data.subjects.find((s) => s.id === ann.subjectId)?.name
                   : undefined;
+                const isProtectedOfficial =
+                  ann.category === 'official' || ann.createdByRole === 'department_head';
+                const canDeleteThisAnn = isDepartmentHead || !isProtectedOfficial;
                 return (
                   <div key={ann.id} className="py-3 first:pt-0 last:pb-0 flex items-start justify-between gap-3">
                     <div className="min-w-0 space-y-1">
-                      <p className="text-sm font-semibold text-[var(--text-primary)] line-clamp-1">{ann.title}</p>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <p className="text-sm font-semibold text-[var(--text-primary)] line-clamp-1">
+                          {ann.title}
+                        </p>
+                        {isProtectedOfficial && (
+                          <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-[var(--urgent-soft)] border border-[var(--urgent-border)] text-[var(--urgent)]">
+                            توجيه رسمي
+                          </span>
+                        )}
+                      </div>
                       <p className="text-xs text-[var(--text-secondary)] tabular-nums">
+                        {ann.createdByName ? `${ann.createdByName} · ` : ''}
                         {ann.isPinned ? 'مثبت · ' : ''}
                         {formatArabicDate(ann.createdAt)} · {ann.questions.length} استفسار
-                        {ann.category === 'urgent' ? ` · ${ann.acknowledgedCount ?? 0} تأكيد وصول` : ''}
+                        {ann.category === 'urgent' || ann.category === 'official'
+                          ? ` · ${ann.acknowledgedCount ?? 0} تأكيد وصول`
+                          : ''}
                       </p>
                     </div>
                     <div className="flex items-center gap-1 shrink-0">
@@ -962,14 +1264,23 @@ export function RepPortalView({
                       >
                         <Pin className="w-3.5 h-3.5" />
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => onDeleteAnnouncement(ann.id)}
-                        title="حذف"
-                        className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg bg-[var(--bg-inset)] border border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--danger)] cursor-pointer"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
+                      {canDeleteThisAnn ? (
+                        <button
+                          type="button"
+                          onClick={() => onDeleteAnnouncement(ann.id)}
+                          title="حذف"
+                          className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg bg-[var(--bg-inset)] border border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--danger)] cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      ) : (
+                        <span
+                          title="التوجيهات الرسمية محمية ولا يمكن لممثل الشعبة حذفها"
+                          className="min-h-[36px] px-2 flex items-center justify-center rounded-lg bg-[var(--bg-inset)] border border-[var(--border-subtle)] text-[10px] text-[var(--text-secondary)] opacity-75"
+                        >
+                          محمي
+                        </span>
+                      )}
                     </div>
                   </div>
                 );
@@ -989,36 +1300,86 @@ export function RepPortalView({
           >
             <h3 className="text-base font-bold text-[var(--text-primary)]">إضافة ملزمة أو ملف PDF</h3>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <div>
-                <label className="block text-xs font-medium text-[var(--text-primary)] mb-1.5">المادة</label>
+                <label className="block text-xs font-medium text-[var(--text-primary)] mb-1.5">
+                  الكورس الدراسي *
+                </label>
                 <select
-                  value={matSubjectId}
-                  onChange={(e) => setMatSubjectId(e.target.value)}
+                  value={matSemester}
+                  onChange={(e) => setMatSemester(e.target.value as SemesterTerm)}
                   className="w-full h-11 px-3 rounded-xl bg-[var(--bg-inset)] border border-[var(--border-subtle)] text-sm text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent)]"
                 >
-                  {data.subjects.map((s) => (
-                    <option key={s.id} value={s.id}>
-                      {s.name}
-                    </option>
-                  ))}
+                  <option value="first">الكورس الأول</option>
+                  <option value="second">الكورس الثاني</option>
                 </select>
               </div>
 
               <div>
-                <label className="block text-xs font-medium text-[var(--text-primary)] mb-1.5">النوع</label>
+                <label className="block text-xs font-medium text-[var(--text-primary)] mb-1.5">
+                  اسم المادة (اختر أو اكتب مادة جديدة) *
+                </label>
+                <input
+                  type="text"
+                  list="room-subjects-datalist"
+                  value={matSubjectName}
+                  onChange={(e) => setMatSubjectName(e.target.value)}
+                  placeholder="اختر مادة أو اكتب اسماً جديداً..."
+                  className="w-full h-11 px-3.5 rounded-xl bg-[var(--bg-inset)] border border-[var(--border-subtle)] text-sm text-[var(--text-primary)] placeholder:text-[var(--text-secondary)]/60 focus:outline-none focus:border-[var(--accent)]"
+                />
+                <datalist id="room-subjects-datalist">
+                  {data.subjects
+                    .filter((s) => resolveSubjectSemester(s) === matSemester)
+                    .map((s) => (
+                      <option key={s.id} value={s.name} />
+                    ))}
+                </datalist>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-[var(--text-primary)] mb-1.5">
+                  تصنيف الملف *
+                </label>
                 <select
                   value={matType}
                   onChange={(e) => setMatType(e.target.value as MaterialType)}
                   className="w-full h-11 px-3 rounded-xl bg-[var(--bg-inset)] border border-[var(--border-subtle)] text-sm text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent)]"
                 >
-                  <option value="lecture">ملزمة محاضرة</option>
+                  <option value="lecture">ملزمة أساسية</option>
                   <option value="summary">ملخص</option>
-                  <option value="exam_bank">بنك أسئلة</option>
-                  <option value="lab">مختبر / واجب</option>
+                  <option value="lab">عملي</option>
+                  <option value="exam_bank">أسئلة</option>
                 </select>
               </div>
             </div>
+
+            {data.subjects.filter((s) => resolveSubjectSemester(s) === matSemester).length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                <span className="text-[var(--text-secondary)]">
+                  مواد {getSemesterLabel(matSemester)}:
+                </span>
+                {data.subjects
+                  .filter((s) => resolveSubjectSemester(s) === matSemester)
+                  .map((s) => {
+                    const isSelected =
+                      normalizeMemberName(matSubjectName) === normalizeMemberName(s.name);
+                    return (
+                      <button
+                        key={s.id}
+                        type="button"
+                        onClick={() => setMatSubjectName(s.name)}
+                        className={`px-2.5 py-1 rounded-lg border text-xs transition-colors cursor-pointer ${
+                          isSelected
+                            ? 'bg-[var(--accent-soft)] border-[var(--accent-border)] text-[var(--accent)] font-semibold'
+                            : 'bg-[var(--bg-inset)] border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                        }`}
+                      >
+                        {s.name}
+                      </button>
+                    );
+                  })}
+              </div>
+            )}
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
@@ -1142,17 +1503,33 @@ export function RepPortalView({
               </div>
             </div>
 
-            <div>
-              <label className="block text-xs font-medium text-[var(--text-primary)] mb-1.5">
-                أستاذ المادة
-              </label>
-              <input
-                type="text"
-                value={subjInstructor}
-                onChange={(e) => setSubjInstructor(e.target.value)}
-                placeholder="مثال: د. مهند العزاوي"
-                className="w-full h-11 px-3.5 rounded-xl bg-[var(--bg-inset)] border border-[var(--border-subtle)] text-sm text-[var(--text-primary)] placeholder:text-[var(--text-secondary)]/60 focus:outline-none focus:border-[var(--accent)]"
-              />
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-medium text-[var(--text-primary)] mb-1.5">
+                  الكورس الدراسي
+                </label>
+                <select
+                  value={subjSemester}
+                  onChange={(e) => setSubjSemester(e.target.value as SemesterTerm)}
+                  className="w-full h-11 px-3 rounded-xl bg-[var(--bg-inset)] border border-[var(--border-subtle)] text-sm text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent)]"
+                >
+                  <option value="first">الكورس الأول</option>
+                  <option value="second">الكورس الثاني</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-[var(--text-primary)] mb-1.5">
+                  أستاذ المادة
+                </label>
+                <input
+                  type="text"
+                  value={subjInstructor}
+                  onChange={(e) => setSubjInstructor(e.target.value)}
+                  placeholder="مثال: د. مهند العزاوي"
+                  className="w-full h-11 px-3.5 rounded-xl bg-[var(--bg-inset)] border border-[var(--border-subtle)] text-sm text-[var(--text-primary)] placeholder:text-[var(--text-secondary)]/60 focus:outline-none focus:border-[var(--accent)]"
+                />
+              </div>
             </div>
 
             <div>
@@ -1188,7 +1565,10 @@ export function RepPortalView({
                     <div key={s.id} className="py-2.5 flex items-center justify-between gap-2 text-xs">
                       <div className="min-w-0">
                         <span className="font-semibold text-[var(--text-primary)]">{s.name}</span>
-                        <span className="text-[var(--text-secondary)] mr-2 tabular-nums">({count} ملف)</span>
+                        <span className="text-[var(--accent)] mr-2">
+                          ({getSemesterLabel(resolveSubjectSemester(s))})
+                        </span>
+                        <span className="text-[var(--text-secondary)] mr-2 tabular-nums">· {count} ملف</span>
                       </div>
                       {isPrimaryRep && (
                         <button
@@ -1214,13 +1594,18 @@ export function RepPortalView({
             </h3>
             <div className="divide-y divide-[var(--border-subtle)] max-h-72 overflow-y-auto">
               {data.materials.map((m) => {
-                const subjName = data.subjects.find((s) => s.id === m.subjectId)?.name ?? '';
+                const subj = data.subjects.find((s) => s.id === m.subjectId);
+                const subjName = m.subjectName || subj?.name || '';
+                const semLabel = getSemesterLabel(
+                  m.semester ?? resolveSubjectSemester(subj)
+                );
+                const catLabel = MATERIAL_CATEGORY_META[m.materialCategory ?? m.type].shortLabel;
                 return (
                   <div key={m.id} className="py-2.5 flex items-center justify-between gap-3 text-xs">
                     <div className="min-w-0">
                       <p className="text-sm font-medium text-[var(--text-primary)] truncate">{m.title}</p>
                       <p className="text-[var(--text-secondary)] tabular-nums">
-                        {subjName} · {formatArabicDate(m.uploadedAt)} · {m.sizeLabel}
+                        {semLabel} · {subjName} · {catLabel} · {formatArabicDate(m.uploadedAt)} · {m.sizeLabel}
                       </p>
                     </div>
                     <div className="flex items-center gap-1.5 shrink-0">
@@ -1547,7 +1932,35 @@ export function RepPortalView({
         </div>
       )}
 
-      {/* SECTION 4: Contributors Honor Board Manager (Primary Rep Only) */}
+      {/* SECTION 4: Cohort Student Roster (Representative & Department Head) */}
+      {effectiveSection === 'roster' && isPrimaryRep && (
+        <CohortRosterView
+          members={rosterMembers}
+          totalCount={rosterTotalCount}
+          loading={loadingMembers}
+          canManage={isPrimaryRep}
+          onRemoveMember={async (memberId) => {
+            if (onRemoveMember) {
+              await onRemoveMember(memberId);
+            }
+          }}
+          onRefresh={async () => {
+            setLoadingMembers(true);
+            try {
+              const res = await fetchRoomMembers(activeRoom.roomId);
+              setRemoteMembers(res.members);
+              setRemoteMemberCount(res.totalCount);
+              if (onRefreshMembers) {
+                await onRefreshMembers();
+              }
+            } finally {
+              setLoadingMembers(false);
+            }
+          }}
+        />
+      )}
+
+      {/* SECTION 5: Contributors Honor Board Manager (Primary Rep Only) */}
       {effectiveSection === 'honors' && isPrimaryRep && (
         <div className="space-y-6">
           <form
@@ -1675,9 +2088,143 @@ export function RepPortalView({
         </div>
       )}
 
-      {/* SECTION 5: Assistants, Room Codes & Theme Settings (Primary Rep Only) */}
+      {/* SECTION 5: Department Head Oversight & Activity Logs */}
+      {effectiveSection === 'oversight' && isDepartmentHead && (
+        <div className="space-y-6">
+          <div className="bg-[var(--bg-surface)] border border-[var(--border-subtle)] shadow-[var(--card-shadow)] rounded-2xl p-5 sm:p-6 space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-start gap-3">
+                <div className="w-10 h-10 rounded-xl bg-[var(--urgent-soft)] border border-[var(--urgent-border)] flex items-center justify-center text-[var(--urgent)] shrink-0">
+                  <ClipboardList className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-base font-bold text-[var(--text-primary)]">
+                    لوحة رقابة القسم ومؤشرات الغرفة
+                  </h3>
+                  <p className="text-xs text-[var(--text-secondary)] mt-0.5 leading-relaxed">
+                    متابعة مباشرة لنشاط ممثل الشعبة والتوجيهات الرسمية وحالة التزام الغرفة بالخطة الدراسية.
+                  </p>
+                </div>
+              </div>
+              <span className="text-[11px] font-semibold px-2.5 py-1 rounded-lg bg-[var(--accent-soft)] border border-[var(--accent-border)] text-[var(--accent)] whitespace-nowrap">
+                {getProgramLabel(activeRoom.programType)}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+              <div className="bg-[var(--bg-inset)] border border-[var(--border-subtle)] rounded-xl p-3 space-y-1">
+                <span className="text-[11px] text-[var(--text-secondary)]">إجمالي التبليغات</span>
+                <p className="text-lg font-bold text-[var(--text-primary)] tabular-nums">
+                  {data.announcements.length}
+                </p>
+              </div>
+              <div className="bg-[var(--bg-inset)] border border-[var(--border-subtle)] rounded-xl p-3 space-y-1">
+                <span className="text-[11px] text-[var(--text-secondary)]">الملازم والملفات</span>
+                <p className="text-lg font-bold text-[var(--text-primary)] tabular-nums">
+                  {data.materials.length}
+                </p>
+              </div>
+              <div className="bg-[var(--bg-inset)] border border-[var(--border-subtle)] rounded-xl p-3 space-y-1">
+                <span className="text-[11px] text-[var(--text-secondary)]">الحصص والامتحانات</span>
+                <p className="text-lg font-bold text-[var(--text-primary)] tabular-nums">
+                  {data.schedule.length + data.exams.length}
+                </p>
+              </div>
+              <div className="bg-[var(--bg-inset)] border border-[var(--border-subtle)] rounded-xl p-3 space-y-1">
+                <span className="text-[11px] text-[var(--text-secondary)]">انتهاء الصلاحية</span>
+                <p className="text-xs font-bold text-[var(--accent)] tabular-nums">
+                  {expiresMeta.remainingLabel}
+                </p>
+              </div>
+            </div>
+          </div>
+
+          <div className="bg-[var(--bg-surface)] border border-[var(--border-subtle)] shadow-[var(--card-shadow)] rounded-2xl p-5 sm:p-6 space-y-4">
+            <div className="flex items-center justify-between gap-3">
+              <h3 className="text-base font-bold text-[var(--text-primary)]">
+                سجل النشاط والتوثيق ({combinedLogs.length})
+              </h3>
+              {loadingLogs && (
+                <span className="text-xs text-[var(--text-secondary)]">جارٍ التحديث...</span>
+              )}
+            </div>
+
+            {combinedLogs.length === 0 ? (
+              <p className="text-xs text-[var(--text-secondary)] bg-[var(--bg-inset)] border border-[var(--border-subtle)] rounded-xl p-4">
+                لم تُسجل عمليات إدارية إضافية في هذه الغرفة بعد. سيظهر هنا اسم وصفة كل مسؤول عند نشر تبليغ أو رفع ملف أو تعديل الجدول.
+              </p>
+            ) : (
+              <div className="divide-y divide-[var(--border-subtle)] max-h-[420px] overflow-y-auto">
+                {combinedLogs.map((log) => (
+                  <div key={log.id} className="py-3 first:pt-0 last:pb-0 flex items-start justify-between gap-3 text-xs">
+                    <div className="min-w-0 space-y-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-bold text-[var(--text-primary)]">{log.actorName}</span>
+                        <span
+                          className={`text-[10px] font-semibold px-1.5 py-0.5 rounded border ${
+                            log.actorRole === 'department_head'
+                              ? 'bg-[var(--urgent-soft)] border-[var(--urgent-border)] text-[var(--urgent)]'
+                              : 'bg-[var(--accent-soft)] border-[var(--accent-border)] text-[var(--accent)]'
+                          }`}
+                        >
+                          {log.actorRole === 'department_head' ? 'رئيس القسم' : 'ممثل الشعبة'}
+                        </span>
+                      </div>
+                      <p className="text-[var(--text-secondary)] leading-relaxed">
+                        {log.targetTitle || log.actionType}
+                      </p>
+                    </div>
+                    <span className="text-[11px] text-[var(--text-secondary)] whitespace-nowrap shrink-0 tabular-nums">
+                      {formatRelativeTime(log.createdAt)}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* SECTION 6: Assistants, 3 Role Codes, Lifecycle TTL & Theme Settings (Primary Rep / Head) */}
       {effectiveSection === 'settings' && isPrimaryRep && (
         <div className="space-y-6">
+          {/* Program Duration & Automatic Lifecycle Expiration Card */}
+          <div data-reveal="" className="card-interactive bg-[var(--bg-surface)] border border-[var(--border-subtle)] shadow-[var(--card-shadow)] rounded-2xl p-5 sm:p-6 space-y-3">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-start gap-3">
+                <div className="w-10 h-10 rounded-xl bg-[var(--accent-soft)] border border-[var(--accent-border)] flex items-center justify-center text-[var(--accent)] shrink-0">
+                  <Clock className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-base font-bold text-[var(--text-primary)]">
+                    المدة الدراسية وانتهاء صلاحية الغرفة
+                  </h3>
+                  <p className="text-xs text-[var(--text-secondary)] mt-0.5 leading-relaxed">
+                    تُغلق الغرفة وتُحذف بياناتها تلقائياً فور انتهاء المدة الدراسية المحددة لضمان الخصوصية وتنظيف السحابة.
+                  </p>
+                </div>
+              </div>
+              <span className="text-xs font-semibold px-2.5 py-1 rounded-lg bg-[var(--accent-soft)] border border-[var(--accent-border)] text-[var(--accent)] whitespace-nowrap">
+                {getProgramLabel(activeRoom.programType)}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+              <div className="bg-[var(--bg-inset)] border border-[var(--border-subtle)] rounded-xl p-3.5 space-y-1">
+                <span className="text-[11px] text-[var(--text-secondary)]">تاريخ الانتهاء المجدول</span>
+                <p className="text-sm font-bold text-[var(--text-primary)] tabular-nums">
+                  {expiresMeta.dateLabel}
+                </p>
+              </div>
+              <div className="bg-[var(--bg-inset)] border border-[var(--border-subtle)] rounded-xl p-3.5 space-y-1">
+                <span className="text-[11px] text-[var(--text-secondary)]">المدة المتبقية</span>
+                <p className="text-sm font-bold text-[var(--accent)] tabular-nums">
+                  {expiresMeta.remainingLabel}
+                </p>
+              </div>
+            </div>
+          </div>
+
           {/* Theme Mode Selector Card */}
           <div data-reveal="" className="card-interactive bg-[var(--bg-surface)] border border-[var(--border-subtle)] shadow-[var(--card-shadow)] rounded-2xl p-5 sm:p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
             <div className="flex items-start gap-3">
@@ -1791,60 +2338,141 @@ export function RepPortalView({
             )}
           </div>
 
-          {/* Room Identity & QR Share Card */}
+          {/* Room 3-Role Codes & QR Share Card */}
           <div data-reveal="" className="card-interactive bg-[var(--bg-surface)] border border-[var(--border-subtle)] shadow-[var(--card-shadow)] rounded-2xl p-5 sm:p-6 space-y-4">
             <div className="flex items-start gap-3">
               <div className="w-10 h-10 rounded-xl bg-[var(--accent-soft)] border border-[var(--accent-border)] flex items-center justify-center text-[var(--accent)] shrink-0">
                 <QrCode className="w-5 h-5" />
               </div>
               <div>
-                <h3 className="text-base font-bold text-[var(--text-primary)]">رموز الغرفة والمشاركة السريعة</h3>
+                <h3 className="text-base font-bold text-[var(--text-primary)]">رموز الأدوار المنفصلة والمشاركة</h3>
                 <p className="text-xs text-[var(--text-secondary)] mt-0.5">
-                  شارك رمز الغرفة أو رمز QR ليتمكن الطلبة من الدخول المباشر وحفظ الغرفة تلقائياً.
+                  شارك رمز الطالب فقط مع طلبة الشعبة، واحتفظ برموز الإدارة (الممثل ورئيس القسم) بسرية تامة.
                 </p>
               </div>
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div className="bg-[var(--bg-inset)] border border-[var(--border-subtle)] rounded-xl p-3.5 space-y-1.5">
-                <div className="flex items-center justify-between text-xs text-[var(--text-secondary)]">
-                  <span>رمز الغرفة للطلاب</span>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      copyWithFeedback(activeRoom.roomCode, 'settings-code', 'تم نسخ رمز الغرفة.')
-                    }
-                    className="text-[var(--accent)] font-semibold hover:opacity-80 cursor-pointer"
-                  >
-                    {copiedKey === 'settings-code' ? 'نُسخ' : 'نسخ'}
-                  </button>
+              <div className="bg-[var(--bg-inset)] border border-[var(--border-subtle)] rounded-xl p-3.5 space-y-2.5 sm:col-span-2">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--text-secondary)]">
+                  <span>كود الطلاب (قراءة وتصويت فقط)</span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        copyWithFeedback(studentRoomCode, 'settings-code', 'تم نسخ كود الطلاب.')
+                      }
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-[var(--accent)] font-semibold hover:opacity-80 cursor-pointer"
+                    >
+                      {copiedKey === 'settings-code' ? (
+                        <Check className="w-3 h-3 text-[var(--success)]" />
+                      ) : (
+                        <Copy className="w-3 h-3" />
+                      )}
+                      <span>{copiedKey === 'settings-code' ? 'نُسخ' : 'نسخ'}</span>
+                    </button>
+                    {!confirmRegenerateStudent && (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmRegenerateStudent(true)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[var(--urgent-soft)] border border-[var(--urgent-border)] text-[var(--urgent)] font-semibold hover:opacity-90 cursor-pointer"
+                      >
+                        <RefreshCw className="w-3 h-3" />
+                        <span>تجديد كود الطلاب</span>
+                      </button>
+                    )}
+                  </div>
                 </div>
-                <p className="text-base font-bold font-mono text-[var(--accent)] tabular-nums" dir="ltr">
-                  {activeRoom.roomCode}
+                <p className="text-lg font-bold font-mono text-[var(--accent)] tabular-nums select-all" dir="ltr">
+                  {studentRoomCode}
                 </p>
+
+                {confirmRegenerateStudent ? (
+                  <div className="pt-2.5 border-t border-[var(--border-subtle)] flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                    <p className="text-[11px] text-[var(--urgent)] font-medium leading-relaxed">
+                      سيتوقف الكود القديم ({studentRoomCode}) فوراً ويصدر كود STD جديد، مع بقاء أكواد الممثل ورئيس القسم دون تغيير.
+                    </p>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        disabled={regeneratingStudentCode}
+                        onClick={async () => {
+                          setRegeneratingStudentCode(true);
+                          try {
+                            await onRegenerateStudentCode();
+                            setConfirmRegenerateStudent(false);
+                          } finally {
+                            setRegeneratingStudentCode(false);
+                          }
+                        }}
+                        className="px-3 py-1.5 rounded-lg bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-60 text-xs font-semibold text-[var(--accent-fg)] cursor-pointer"
+                      >
+                        {regeneratingStudentCode ? 'جارٍ التجديد...' : 'تأكيد التجديد'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={regeneratingStudentCode}
+                        onClick={() => setConfirmRegenerateStudent(false)}
+                        className="px-3 py-1.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-xs text-[var(--text-secondary)] cursor-pointer"
+                      >
+                        إلغاء
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <p className="text-[11px] text-[var(--text-secondary)]">
+                    إذا تسرب كود الطلاب خارج الدفعة يمكنك تجديده فوراً لإبطال الكود السابق.
+                  </p>
+                )}
               </div>
 
-              <div className="bg-[var(--bg-inset)] border border-[var(--border-subtle)] rounded-xl p-3.5 space-y-1.5">
-                <div className="flex items-center justify-between text-xs text-[var(--text-secondary)]">
-                  <span>الرمز السري للممثل</span>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      copyWithFeedback(
-                        activeRoom.repPasscode,
-                        'settings-rep-pass',
-                        'تم نسخ الرمز السري للممثل.'
-                      )
-                    }
-                    className="text-[var(--accent)] font-semibold hover:opacity-80 cursor-pointer"
-                  >
-                    {copiedKey === 'settings-rep-pass' ? 'نُسخ' : 'نسخ'}
-                  </button>
+              {(activeRoom.repCode || activeRoom.repPasscode) && (
+                <div className="bg-[var(--bg-inset)] border border-[var(--border-subtle)] rounded-xl p-3.5 space-y-1.5">
+                  <div className="flex items-center justify-between text-xs text-[var(--text-secondary)]">
+                    <span>رمز ممثل الشعبة (سري)</span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        copyWithFeedback(
+                          activeRoom.repCode || activeRoom.repPasscode,
+                          'settings-rep-pass',
+                          'تم نسخ رمز ممثل الشعبة.'
+                        )
+                      }
+                      className="text-[var(--accent)] font-semibold hover:opacity-80 cursor-pointer"
+                    >
+                      {copiedKey === 'settings-rep-pass' ? 'نُسخ' : 'نسخ'}
+                    </button>
+                  </div>
+                  <p className="text-base font-bold font-mono text-[var(--text-primary)] tabular-nums" dir="ltr">
+                    {activeRoom.repCode || activeRoom.repPasscode}
+                  </p>
                 </div>
-                <p className="text-base font-bold font-mono text-[var(--text-primary)] tabular-nums" dir="ltr">
-                  {activeRoom.repPasscode}
-                </p>
-              </div>
+              )}
+
+              {isDepartmentHead && activeRoom.headCode && (
+                <div className="sm:col-span-2 bg-[var(--urgent-soft)] border border-[var(--urgent-border)] rounded-xl p-3.5 space-y-1.5">
+                  <div className="flex items-center justify-between text-xs text-[var(--urgent)]">
+                    <span className="font-semibold">رمز رئيس القسم (سري للغاية)</span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        copyWithFeedback(
+                          activeRoom.headCode || '',
+                          'settings-head-pass',
+                          'تم نسخ رمز رئيس القسم.'
+                        )
+                      }
+                      className="font-semibold hover:opacity-80 cursor-pointer"
+                    >
+                      {copiedKey === 'settings-head-pass' ? 'نُسخ' : 'نسخ'}
+                    </button>
+                  </div>
+                  <p className="text-base font-bold font-mono text-[var(--urgent)] tabular-nums" dir="ltr">
+                    {activeRoom.headCode}
+                  </p>
+                </div>
+              )}
             </div>
 
             <button
@@ -1853,7 +2481,7 @@ export function RepPortalView({
               className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 min-h-[42px] rounded-xl bg-[var(--accent-soft)] hover:opacity-90 border border-[var(--accent-border)] text-xs font-semibold text-[var(--accent)] transition-opacity cursor-pointer"
             >
               <QrCode className="w-4 h-4" />
-              <span>فتح نافذة رمز QR والرابط المباشر</span>
+              <span>فتح نافذة رمز QR والرابط المباشر للطلبة</span>
             </button>
           </div>
         </div>

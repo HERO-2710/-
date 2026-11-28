@@ -60,6 +60,15 @@ export function classifyAnnouncementVisual(
     };
   }
 
+  // 3.5 Official Department Head directive
+  if (ann.category === 'official') {
+    return {
+      type: 'general',
+      label: 'توجيه رسمي',
+      tone: 'accent',
+    };
+  }
+
   // 4. General announcement fallback
   return {
     type: 'general',
